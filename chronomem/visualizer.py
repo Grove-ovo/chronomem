@@ -1,4 +1,4 @@
-"""Memory version-chain timeline visualizer (PRD §5 deliverable).
+"""Memory version-chain timeline visualizer (PRD v2.0, FR-I05).
 
 Generates a fully self-contained ``visualizer/index.html`` (no external
 assets, no build step) that renders every ``(namespace, entity, slot)``
@@ -15,19 +15,27 @@ Data is embedded as JSON so the page works offline from ``file://``.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 from chronomem.store import MemoryStore
 
-__all__ = ["collect_visualization_data", "render_visualizer", "HTML_TEMPLATE"]
+__all__ = [
+    "HTML_TEMPLATE",
+    "collect_visualization_data",
+    "embed_json",
+    "render_visualizer",
+]
 
 
-def collect_visualization_data(store: MemoryStore) -> Dict[str, Any]:
+def collect_visualization_data(store: MemoryStore) -> dict[str, Any]:
     atoms = store.all_atoms()
     max_turn = store.max_turn()
-    by_key: Dict[Any, List[Dict[str, Any]]] = {}
+    by_key: dict[Any, list[dict[str, Any]]] = {}
     for a in atoms:
         by_key.setdefault((a.namespace, a.entity, a.slot), []).append({
             "atom_id": a.atom_id,
@@ -229,11 +237,55 @@ render();
 """
 
 
+def embed_json(data: Any) -> str:
+    """JSON for use inside an inline ``<script>`` block.
+
+    Memory values are attacker-controllable text. Everything that could end
+    the script element or break a JS string literal is escaped: ``<`` (so
+    ``</script>`` cannot close the block) and the line separators U+2028 /
+    U+2029, which JSON allows in strings but JavaScript (before ES2019) does
+    not. The escapes stay valid JSON, so ``JSON.parse`` gives the original
+    text back.
+    """
+    text = json.dumps(data, ensure_ascii=False)
+    return (
+        text.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Write through a temporary file next to ``path``, then rename it over.
+
+    A reader never sees a half-written page, and an interrupted or failed
+    write leaves the previous page as it was.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    created = False
+    try:
+        # "x": never write over a file that is already there, whoever made it.
+        # The newline is pinned to LF: the page has the same bytes on every
+        # platform, as the committed one has. Text mode would write CRLF on
+        # Windows, and a test compares the page with the committed one.
+        with open(tmp, "x", encoding="utf-8", newline="\n") as handle:
+            created = True
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if created:  # only a file this call made is removed
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
+
+
 def render_visualizer(store: MemoryStore, out_path: str) -> str:
     """Write the self-contained timeline HTML for the given store."""
     data = collect_visualization_data(store)
-    html = HTML_TEMPLATE.replace("__DATA__", json.dumps(data, ensure_ascii=False))
+    html = HTML_TEMPLATE.replace("__DATA__", embed_json(data))
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(html, encoding="utf-8")
+    _write_atomically(path, html)
     return str(path)

@@ -1,41 +1,50 @@
-"""M4 — temporal-aware hybrid retriever & time-travel query (PRD §3.4).
+"""Temporal-aware hybrid retriever and time-travel query (PRD v2.0, FR-R01 and FR-R02).
 
 Two retrieval modes over the MVCC store:
 
 ``retrieve_current(query)``
     hybrid scoring = (entity, slot) exact-key match + FTS5 BM25 (Chinese
-    bigram / stemmed-latin tokenization) + token-overlap semantic score,
+    bigram / stemmed-latin tokenization) + token-overlap score,
     with a **hard filter**: only ``status == 'active'`` atoms can be
     returned. Matching ``retracted`` / ``anchor_drifted`` atoms are surfaced
     as explicit *notices* so the agent can abstain instead of hallucinating.
+    A notice is only raised for a key that has no active version: after a
+    slot is retracted and later written again, it is answerable again.
 
 ``retrieve_as_of(turn_id, query)``
     reconstructs the exact world state at historical ``turn_id`` using the
     MVCC visibility windows ``valid_from_turn <= t AND (valid_to_turn IS NULL
     OR valid_to_turn > t)`` — answering "what config did we use before the
     change in turn N" style questions.
+
+The full-text index (``memory_fts``) is owned and maintained by
+:class:`~chronomem.store.MemoryStore` through triggers. It covers every
+version, including expired, retracted and drifted ones, because time travel
+and abstention notices have to recall those. The retriever only reads it;
+:meth:`Retriever.index_atom` and :meth:`Retriever.index_all` remain for
+compatibility and repair.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from chronomem.store import Atom, MemoryStore
-from chronomem.tokenizer import fts_query, normalize_tokens, tokens_to_text
+from chronomem.tokenizer import (
+    flatten_value,
+    fts_query,
+    make_summary_text,
+    normalize_tokens,
+)
 
-__all__ = ["Retriever", "ScoredAtom", "RetrievalResult", "make_summary_text",
-           "flatten_value"]
-
-_FTS_SCHEMA = """
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-    summary_text,
-    content='memory_atoms',
-    content_rowid='atom_id',
-    tokenize='unicode61'
-);
-"""
+__all__ = [
+    "RetrievalResult",
+    "Retriever",
+    "ScoredAtom",
+    "flatten_value",
+    "make_summary_text",
+]
 
 # score fusion weights
 W_FTS = 1.0        # FTS5 BM25 ranking position
@@ -43,29 +52,13 @@ W_KEY = 1.5        # exact (entity, slot) match
 W_JACCARD = 0.6    # token overlap between query and summary
 
 
-def flatten_value(value: Any) -> str:
-    """Flatten structured values (dict/list/scalar) into retrieval text."""
-    if isinstance(value, dict):
-        return " ".join(f"{k} {flatten_value(v)}" for k, v in value.items())
-    if isinstance(value, (list, tuple)):
-        return " ".join(flatten_value(v) for v in value)
-    return str(value)
-
-
-def make_summary_text(entity: str, slot: str, value: Any) -> str:
-    """Normalized (bigram/stemmed) FTS text for an atom (PRD field
-    ``summary_text`` — '供 FTS5 检索的归一化文本')."""
-    raw = f"{entity} {slot} {flatten_value(value)}"
-    return tokens_to_text(normalize_tokens(raw))
-
-
 @dataclass(frozen=True)
 class ScoredAtom:
     atom: Atom
     score: float
-    match_reasons: Tuple[str, ...] = ()
+    match_reasons: tuple[str, ...] = ()
 
-    def as_context_item(self) -> Dict[str, Any]:
+    def as_context_item(self) -> dict[str, Any]:
         """Dict view used to build the agent context / poisoning audit."""
         return {
             "atom_id": self.atom.atom_id,
@@ -84,11 +77,11 @@ class ScoredAtom:
 @dataclass
 class RetrievalResult:
     query: str
-    results: List[ScoredAtom] = field(default_factory=list)
-    notices: List[Dict[str, Any]] = field(default_factory=list)
+    results: list[ScoredAtom] = field(default_factory=list)
+    notices: list[dict[str, Any]] = field(default_factory=list)
 
     @property
-    def top(self) -> Optional[ScoredAtom]:
+    def top(self) -> ScoredAtom | None:
         return self.results[0] if self.results else None
 
     @property
@@ -100,7 +93,7 @@ class RetrievalResult:
         stale = sum(1 for s in self.results if s.atom.status != "active")
         return stale / len(self.results)
 
-    def context_items(self) -> List[Dict[str, Any]]:
+    def context_items(self) -> list[dict[str, Any]]:
         return [s.as_context_item() for s in self.results]
 
 
@@ -109,51 +102,54 @@ class Retriever:
 
     def __init__(self, store: MemoryStore) -> None:
         self.store = store
-        with store._lock:  # reuse the store's connection/lock
-            store._conn.execute(_FTS_SCHEMA)
-            store._conn.commit()
 
     # ------------------------------------------------------------------ #
     # index maintenance
     # ------------------------------------------------------------------ #
     def index_atom(self, atom: Atom) -> None:
-        """Add one atom's normalized summary to the FTS index."""
-        text = atom.summary_text or make_summary_text(
-            atom.entity, atom.slot, atom.value
-        )
-        with self.store._lock:
-            self.store._conn.execute(
-                "INSERT OR REPLACE INTO memory_fts(rowid, summary_text) VALUES (?, ?)",
-                (atom.atom_id, text),
-            )
-            self.store._conn.commit()
+        """Make sure ``atom`` is searchable through the full-text index.
+
+        The store keeps the index in sync through triggers, so writes do not
+        need this call. It is kept for callers that wrote to the database
+        behind the store's back. An external-content index cannot simply be
+        asked whether a row is present (``SELECT ... FROM memory_fts`` reads
+        the content table, not the index), so the entry is checked term by
+        term, and the whole index is rebuilt when a term is missing: a
+        partially lost entry cannot be patched without knowing what the
+        index still holds.
+        """
+        missing = False
+        with self.store._transaction() as conn:
+            row = conn.execute(
+                "SELECT summary_text FROM memory_atoms WHERE atom_id = ?", (atom.atom_id,)
+            ).fetchone()
+            if row is None:
+                return
+            for token in set((row["summary_text"] or "").split()):
+                hit = conn.execute(
+                    "SELECT 1 FROM memory_fts WHERE memory_fts MATCH ? AND rowid = ?",
+                    (fts_query([token]), atom.atom_id),
+                ).fetchone()
+                if hit is None:
+                    missing = True
+                    break
+        if missing:
+            self.store.rebuild_fts_index()
 
     def index_all(self) -> int:
-        """(Re-)index every atom; returns the number indexed."""
-        atoms = self.store.all_atoms()
-        with self.store._lock:
-            self.store._conn.execute("DELETE FROM memory_fts")
-            for atom in atoms:
-                text = atom.summary_text or make_summary_text(
-                    atom.entity, atom.slot, atom.value
-                )
-                self.store._conn.execute(
-                    "INSERT INTO memory_fts(rowid, summary_text) VALUES (?, ?)",
-                    (atom.atom_id, text),
-                )
-            self.store._conn.commit()
-        return len(atoms)
+        """Rebuild the full-text index from the store; returns the atoms indexed."""
+        return self.store.rebuild_fts_index()
 
     # ------------------------------------------------------------------ #
     # scoring helpers
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _token_set(atom: Atom) -> set:
+    def _token_set(atom: Atom) -> set[str]:
         return set((atom.summary_text or "").split()) | {atom.entity, atom.slot}
 
-    def _score(self, query_tokens: List[str], atom: Atom,
-               fts_pos: Optional[int]) -> Tuple[float, Tuple[str, ...]]:
-        reasons: List[str] = []
+    def _score(self, query_tokens: list[str], atom: Atom,
+               fts_pos: int | None) -> tuple[float, tuple[str, ...]]:
+        reasons: list[str] = []
         score = 0.0
         qset = set(query_tokens)
         overlap = self._token_set(atom) & qset
@@ -169,7 +165,7 @@ class Retriever:
 
         return score, tuple(reasons)
 
-    def _key_bonus(self, query_tokens: List[str], atom: Atom) -> float:
+    def _key_bonus(self, query_tokens: list[str], atom: Atom) -> float:
         """Exact (entity, slot) match bonus: both identifiers appear in query."""
         q = set(query_tokens)
         hit = {atom.entity, atom.slot} <= q
@@ -182,16 +178,16 @@ class Retriever:
         self,
         query: str,
         *,
-        namespace: Optional[str] = None,
+        namespace: str | None = None,
         top_k: int = 5,
-        entity: Optional[str] = None,
-        slot: Optional[str] = None,
+        entity: str | None = None,
+        slot: str | None = None,
     ) -> RetrievalResult:
         """Zero-poisoning current-state retrieval with abstention notices."""
         ns = namespace if namespace is not None else "default"
         query_tokens = normalize_tokens(query)
 
-        fts_pos: Dict[int, int] = {}
+        fts_pos: dict[int, int] = {}
         if query_tokens:
             try:
                 rows = self.store._conn.execute(
@@ -211,8 +207,13 @@ class Retriever:
             or (entity and a.entity == entity and slot and a.slot == slot)
         }
 
-        scored: List[ScoredAtom] = []
-        notices: List[Dict[str, Any]] = []
+        scored: list[ScoredAtom] = []
+        # one notice per key, for its most recent unavailable version
+        notices: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # whether a key seen among the non-active candidates is answerable now
+        answerable: dict[tuple[str, str, str], bool] = {}
+        # a caller that names a key is told about that key only
+        named_key = (entity, slot) if entity is not None and slot is not None else None
 
         for atom_id, atom in candidates.items():
             score, reasons = self._score(query_tokens, atom, fts_pos.get(atom_id))
@@ -226,27 +227,38 @@ class Retriever:
             if slot is not None and atom.slot == slot:
                 score += 0.8
                 reasons += ("slot_match",)
-            if score <= 0.0:
-                continue
+            # every candidate matched something, so its score is above zero
             sa = ScoredAtom(atom, score, reasons)
             if atom.status == "active":
                 scored.append(sa)
             elif atom.status in ("retracted", "anchor_drifted"):
-                # never returned as a result — surfaced as an abstention notice
-                notices.append({
-                    "type": atom.status,
-                    "entity": atom.entity,
-                    "slot": atom.slot,
-                    "atom_id": atom.atom_id,
-                    "valid_from_turn": atom.valid_from_turn,
-                    "valid_to_turn": atom.valid_to_turn,
-                    "anchor_path": atom.anchor_path,
-                    "score": round(score, 6),
-                })
+                if named_key is not None and (atom.entity, atom.slot) != named_key:
+                    continue
+                if atom.key not in answerable:
+                    live = self.store.get_active(
+                        atom.entity, atom.slot, namespace=atom.namespace
+                    )
+                    answerable[atom.key] = live is not None
+                # never returned as a result; surfaced as an abstention notice,
+                # but only while nothing active holds this key
+                if not answerable[atom.key]:
+                    notice = {
+                        "type": atom.status,
+                        "entity": atom.entity,
+                        "slot": atom.slot,
+                        "atom_id": atom.atom_id,
+                        "valid_from_turn": atom.valid_from_turn,
+                        "valid_to_turn": atom.valid_to_turn,
+                        "anchor_path": atom.anchor_path,
+                        "score": round(score, 6),
+                    }
+                    earlier = notices.get(atom.key)
+                    if earlier is None or earlier["atom_id"] < atom.atom_id:
+                        notices[atom.key] = notice
 
         scored.sort(key=lambda s: s.score, reverse=True)
-        notices.sort(key=lambda n: n["score"], reverse=True)
-        return RetrievalResult(query, scored[:top_k], notices[:top_k])
+        raised = sorted(notices.values(), key=lambda n: n["score"], reverse=True)
+        return RetrievalResult(query, scored[:top_k], raised[:top_k])
 
     # ------------------------------------------------------------------ #
     # time travel
@@ -254,12 +266,12 @@ class Retriever:
     def retrieve_as_of(
         self,
         turn_id: int,
-        query: Optional[str] = None,
+        query: str | None = None,
         *,
-        namespace: Optional[str] = None,
-        top_k: Optional[int] = None,
-        entity: Optional[str] = None,
-        slot: Optional[str] = None,
+        namespace: str | None = None,
+        top_k: int | None = None,
+        entity: str | None = None,
+        slot: str | None = None,
     ) -> RetrievalResult:
         """Exact world-state snapshot at historical ``turn_id``."""
         ns = namespace if namespace is not None else "default"
@@ -267,16 +279,22 @@ class Retriever:
             a for a in self.store.snapshot_as_of(turn_id, namespace=ns)
             if a.key[0] == ns
         ]
-        if query is None:
+        query_tokens = normalize_tokens(query) if query else []
+        if query is None or not query_tokens:
+            # no words to rank by, so this is a listing; entity and slot narrow it
+            if entity is not None:
+                snapshot = [a for a in snapshot if a.entity == entity]
+            if slot is not None:
+                snapshot = [a for a in snapshot if a.slot == slot]
             ordered = sorted(
                 snapshot, key=lambda a: (a.entity, a.slot, -a.valid_from_turn)
             )
             results = [ScoredAtom(a, 1.0, ("snapshot",)) for a in ordered]
-            return RetrievalResult(query or f"as_of:{turn_id}",
+            label = (query or "").strip()
+            return RetrievalResult(label or f"as_of:{turn_id}",
                                    results[: top_k or len(results)], [])
 
-        query_tokens = normalize_tokens(query)
-        fts_pos: Dict[int, int] = {}
+        fts_pos: dict[int, int] = {}
         try:
             rows = self.store._conn.execute(
                 "SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? "
@@ -287,7 +305,7 @@ class Retriever:
         except Exception:
             fts_pos = {}
 
-        scored: List[ScoredAtom] = []
+        scored: list[ScoredAtom] = []
         for atom in snapshot:
             score, reasons = self._score(query_tokens, atom, fts_pos.get(atom.atom_id))
             key_bonus = self._key_bonus(query_tokens, atom)
@@ -301,7 +319,7 @@ class Retriever:
                 score += 0.8
                 reasons += ("slot_match",)
             if score > 0.0:
-                scored.append(ScoredAtom(atom, score, reasons + ("as_of",)))
+                scored.append(ScoredAtom(atom, score, (*reasons, "as_of")))
         scored.sort(key=lambda s: s.score, reverse=True)
         return RetrievalResult(query, scored[: top_k or len(scored)], [])
 
@@ -310,14 +328,17 @@ class Retriever:
     # ------------------------------------------------------------------ #
     def retrieve_by_key(
         self, entity: str, slot: str, *, namespace: str = "default"
-    ) -> Tuple[Optional[Atom], List[Dict[str, Any]]]:
-        """Direct (entity, slot) lookup: active atom + abstention notices."""
+    ) -> tuple[Atom | None, list[dict[str, Any]]]:
+        """Direct ``(entity, slot)`` lookup: the active atom, and one notice
+        when there is none. The notice names the most recent version that is
+        not available; earlier ones are history."""
         active = self.store.get_active(entity, slot, namespace=namespace)
-        notices: List[Dict[str, Any]] = []
+        notice: dict[str, Any] | None = None
         if active is None:
             for atom in self.store.versions(entity, slot, namespace=namespace):
-                if atom.status in ("retracted", "anchor_drifted") and atom.valid_to_turn is not None:
-                    notices.append({
+                if (atom.status in ("retracted", "anchor_drifted")
+                        and atom.valid_to_turn is not None):
+                    notice = {
                         "type": atom.status,
                         "entity": entity,
                         "slot": slot,
@@ -325,5 +346,5 @@ class Retriever:
                         "valid_from_turn": atom.valid_from_turn,
                         "valid_to_turn": atom.valid_to_turn,
                         "anchor_path": atom.anchor_path,
-                    })
-        return active, notices
+                    }
+        return active, [notice] if notice else []

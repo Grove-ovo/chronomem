@@ -5,16 +5,16 @@ from __future__ import annotations
 import json
 import platform
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 from benchmarks.dataset import dataset_summary
-from benchmarks.metrics import slot_prf1
+from benchmarks.systems import TOKENIZER, TOKENIZER_IS_APPROXIMATE
 
 __all__ = ["write_reports"]
 
-SYSTEM_ORDER = ["ChronoMem", "Full-Context", "Rolling Summary", "Naive Vector RAG"]
+SYSTEM_ORDER = ["ChronoMem", "Full-Context", "Sliding Window", "Naive Vector RAG"]
 
 METHOD_NOTES = """\
 ### 评测方法（确定性 harness，隔离记忆管理能力）
@@ -26,16 +26,46 @@ METHOD_NOTES = """\
 |---|---|---|---|
 | **ChronoMem** | MVCC 版本链 + 四态冲突消解 + 锚点指纹 | `valid_from/to_turn` 精确窗口 | AST 符号 SHA256 指纹 |
 | Full-Context | 全量原始对话扫描 | 按轮次过滤 | 无 |
-| Rolling Summary | 会话摘要窗口（最近 3 会话） | 无（只有最新态） | 无 |
-| Naive Vector RAG | 全量切块 TF-IDF 向量 Top-K | 无 | 无 |
+| Sliding Window | 最近 3 个会话的记录，原样保留；窗口外的会话丢弃；不做摘要 | 无（只有最新态） | 无 |
+| Naive Vector RAG | 全量切块 TF-IDF 稀疏向量 Top-K（词法，不是嵌入模型） | 无 | 无 |
 
-指标定义严格遵循 PRD §2：
+指标编号与定义对应 PRD v2.0 §9.2：
 
-* **Temporal_State_Acc** = 严格采纳最新有效状态作答的查询数 / 经历过状态覆写的查询总数（reversal 类）；
-* **Stale_Poisoning_Rate** = 当前态查询注入上下文的过期/撤销/漂移条目数 / 注入上下文总条数（逐条按 ground-truth 演化账本审计）；
-* **Slot_Merge_F1** = 局部修改后最终槽位集合 vs Ground-Truth 的字段级 P/R/F1（partial_update 类，值错误的字段同时计入 FP 与 FN）；
-* **Abstention_Acc** = 拒答类查询（已撤销 / 从未提及 / 锚点漂移）中准确识别并拒答的比例（严格模式：拒答原因也必须正确）。
+* **Temporal_State_Acc**（TSA）= 严格采纳最新有效状态作答的查询数 / 经历过状态覆写的查询总数（reversal 类）；
+* **Stale_Poisoning_Rate**（SPR）= 当前态查询注入上下文的过期/撤销/漂移条目数 / 注入上下文总条数（逐条按 ground-truth 演化账本审计）；
+* **Slot_Merge_F1**（SMF）= 局部修改后最终槽位集合 vs Ground-Truth 的字段级 P/R/F1（partial_update 类，值错误的字段同时计入 FP 与 FN）；
+* **Abstention_Acc**（AA）= 拒答类查询（已撤销 / 从未提及 / 锚点漂移）中准确识别并拒答的比例（严格模式：拒答原因也必须正确）；
+* **As_Of_Acc**（AOA）= 时间旅行查询中严格还原目标时点状态的查询数 / 时间旅行查询总数。
 """
+
+# PRD v2.0 §9.4 lists what an evaluation has to say about itself. A report
+# travels without the README, so it carries these statements itself.
+LIMITATIONS = """\
+### 局限（读结论前必看）
+
+* **四套系统都是规则实现，全程没有调用语言模型。** 本报告衡量的是记忆管理，
+  不衡量抽取或作答的模型能力。
+* **不衡量抽取。** 对话的每一轮都附带结构化的 statement 元数据（实体、槽位、值、操作），
+  四套系统同等可见。
+* **不衡量检索。** 作答时直接使用查询给出的 `(entity, slot)`，也就是标准答案里的键。
+  按这个做法得到的数字不是检索质量，也不构成 PRD v2.0 §9.4 第 2 条意义上的检索评测；
+  去掉这一输入是 ChronoBench v2 的内容（PRD FR-E01）。
+* **数据是合成的。** 样本由模板程序化生成，比真实对话简单、规整。结论只说明在这套合成
+  数据上几种记忆管理方式的差别，不能外推为生产环境的效果。
+* **基线是为对照写的简化实现**，不代表这些做法的最优形态。其中 Sliding Window 不调用
+  模型做摘要，只保留最近 3 个会话的记录；Naive Vector RAG 的向量是 TF-IDF 稀疏向量
+  （词法），不是嵌入模型的稠密向量。
+* **ChronoMem 的污染率是结构性的。** 当前态检索只可能返回现行记忆，这是设计保证加
+  测试确认，不是统计意义上的优势。
+"""
+
+# (metric, label) of the accuracy figures the conclusion compares
+ACCURACY_METRICS: tuple[tuple[str, str], ...] = (
+    ("Temporal_State_Acc", "最新状态准确率"),
+    ("Slot_Merge_F1", "槽位合并 F1"),
+    ("Abstention_Acc", "拒答准确率"),
+    ("As_Of_Acc", "时间旅行准确率"),
+)
 
 
 def _fmt(v: Any, pct: bool = True) -> str:
@@ -46,16 +76,67 @@ def _fmt(v: Any, pct: bool = True) -> str:
     return f"{v:.1f}"
 
 
-def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str, str]:
+def _headline(metrics: dict[str, dict[str, Any]]) -> str:
+    """The conclusion paragraph, worded by the numbers.
+
+    ChronoMem is compared with the *best* baseline on each metric, never with
+    a chosen one, and a tie is called a tie.
+    """
+    baselines = SYSTEM_ORDER[1:]
+    chrono = metrics["ChronoMem"]
+
+    poisoning = "、".join(
+        f"{name} {_fmt(metrics[name]['Stale_Poisoning_Rate'])}" for name in baselines)
+    comparisons = []
+    for key, label in ACCURACY_METRICS:
+        rival = max(baselines, key=lambda name: _rank(metrics[name][key]))
+        mine, theirs = chrono[key], metrics[rival][key]
+        if mine is None or theirs is None:
+            comparisons.append(f"{label}没有数据")
+        elif mine == theirs:
+            comparisons.append(f"{label}持平（{_fmt(mine)}）")
+        else:
+            word = "更高" if mine > theirs else "更低"
+            comparisons.append(f"{label}{word}（{_fmt(mine)} 对 {_fmt(theirs)}，{rival}）")
+
+    tokens = "Avg_Context_Tokens_Per_Query"
+    leanest = min(baselines, key=lambda name: metrics[name][tokens])
+    return (
+        f"**关键结论**：ChronoMem 当前态查询的过期记忆污染率为 "
+        f"**{_fmt(chrono['Stale_Poisoning_Rate'])}**（{poisoning}）。"
+        f"与三套基线中最好的一套逐项比较：{'，'.join(comparisons)}；"
+        f"每查询上下文 {chrono[tokens]:.0f} Token，"
+        f"基线中最少的是 {leanest}（{metrics[leanest][tokens]:.0f}）。"
+    )
+
+
+def _rank(value: float | None) -> tuple[bool, float]:
+    """Sort key for a figure that may be missing: a missing one ranks lowest."""
+    return (value is not None, value if value is not None else 0.0)
+
+
+def write_reports(
+    result: dict[str, Any],
+    out_dir: str = "reports",
+    samples: list[dict[str, Any]] | None = None,
+    seed: int = 20261111,
+) -> dict[str, str]:
+    """Write the Markdown report and the raw JSON next to it.
+
+    ``samples`` are the samples that were actually run; they decide what the
+    header reports. Without them the full dataset for ``seed`` is assumed.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     metrics = result["metrics"]["per_system"]
     by_cat = result["metrics"]["per_category"]
 
-    from benchmarks.dataset import build_chronobench_100
-    ds = dataset_summary(build_chronobench_100())
+    if samples is None:
+        from benchmarks.dataset import build_chronobench_100
+        samples = build_chronobench_100(seed)
+    ds = dataset_summary(samples)
 
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     lines: list[str] = []
     ap = lines.append
 
@@ -65,9 +146,15 @@ def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str,
     cat_str = "、".join(f"{c}×{n}" for c, n in ds["by_category"].items())
     ap(f"- 数据集：{ds['samples']} 组多会话冲突演化样本（{cat_str}），共 {ds['queries']} 条评测查询")
     ap(f"- 运行环境：Python {platform.python_version()} / SQLite {sqlite3.sqlite_version}")
-    ap(f"- 随机种子：20261111（数据集与基线全部确定性可复现）")
+    ap(f"- 随机种子：{seed}（数据集与基线全部确定性可复现）")
+    ap(f"- Token 计量：{TOKENIZER}")
+    if TOKENIZER_IS_APPROXIMATE:
+        ap("  （未安装 tiktoken，Token 数为近似值；"
+           "`pip install \"chronomem[eval]\"` 后重跑可得 BPE 计量）")
     ap("")
     ap(METHOD_NOTES)
+    ap("")
+    ap(LIMITATIONS)
     ap("")
 
     # ---------------- headline table ---------------- #
@@ -82,14 +169,7 @@ def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str,
            f"{_fmt(m['Abstention_Acc'])} | {_fmt(m['As_Of_Acc'])} | "
            f"{_fmt(m['False_Abstention_Rate'])} | {m['Avg_Context_Tokens_Per_Query']:.0f} |")
     ap("")
-
-    chrono = metrics["ChronoMem"]
-    naive = metrics["Naive Vector RAG"]
-    ap(f"**关键结论**：ChronoMem 将当前态查询的过期记忆污染率压降至 "
-       f"**{_fmt(chrono['Stale_Poisoning_Rate'])}**"
-       f"（Naive Vector RAG 为 {_fmt(naive['Stale_Poisoning_Rate'])}，"
-       f"Full-Context 为 {_fmt(metrics['Full-Context']['Stale_Poisoning_Rate'])}），"
-       f"同时在最新状态准确率、局部合并 F1、时间旅行问答与拒答率上全面领先 Naive Vector RAG。")
+    ap(_headline(metrics))
     ap("")
 
     # ---------------- per-category ---------------- #
@@ -109,7 +189,7 @@ def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str,
         ap("|---|---|")
         for name in SYSTEM_ORDER:
             val = by_cat.get(cat, {}).get(name, {})
-            v = list(val.values())[0] if val else None
+            v = next(iter(val.values())) if val else None
             ap(f"| **{name}** | {_fmt(v)} |")
         ap("")
 
@@ -141,20 +221,25 @@ def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str,
         "anchor_drift": "绑定文件/AST 符号被重构后拒绝引用失效记忆",
     }
     for cat in cat_desc:
-        ap(f"| {cat} | {ds['by_category'][cat]} | {cat_desc[cat]} |")
+        # a subset handed to the library need not hold every category
+        ap(f"| {cat} | {ds['by_category'].get(cat, 0)} | {cat_desc[cat]} |")
     ap("")
 
     ap("## 5. 复现")
     ap("")
     ap("```bash")
-    ap("chronomem bench                 # 全量 100 组评测，生成 reports/chronobench_results.md")
+    if len(samples) == 100 and seed == 20261111:
+        ap("chronomem bench                 # 全量 100 组评测，生成 reports/chronobench_results.md")
+    else:
+        ap(f"chronomem bench --samples {len(samples)} --seed {seed}   # 生成 reports/chronobench_results.md")
     ap("chronomem visualize --demo      # 生成记忆版本链时间轴可视化 visualizer/index.html")
-    ap("pytest tests/ -q                # 74 项单元测试（含 MVCC 不变量随机风暴）")
+    ap("pytest                           # 单元测试，含 MVCC 不变量的随机压力测试")
     ap("```")
     ap("")
 
     md_path = out / "chronobench_results.md"
-    md_path.write_text("\n".join(lines), encoding="utf-8")
+    # LF on every platform, like the report committed in the repository
+    md_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
     json_path = out / "chronobench_results.json"
     json_path.write_text(json.dumps({
@@ -162,6 +247,6 @@ def write_reports(result: Dict[str, Any], out_dir: str = "reports") -> Dict[str,
         "dataset": ds,
         "metrics": metrics,
         "per_category": by_cat,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     return {"markdown": str(md_path), "json": str(json_path)}

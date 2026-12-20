@@ -1,13 +1,13 @@
----
-kind: spec
-title: "PRD 2 (Markdown): ChronoMem — 抗过期污染的时效状态与代码锚点 AI 长期记忆引擎"
-comments: none
----
+# ChronoMem PRD v1.0（已归档）
+
+> **本文件已归档，仅供追溯。** 现行的产品需求是 [ChronoMem PRD v2.0](ChronoMem_PRD_v2.0.md)，2026-12-14 起生效。
+> v2.0 把产品重新定位为“给 Agent 的长期记忆引擎”并取代了本文件；本文件描述的模块与验收标准对应 v0.1 的实现。
+> 原文引用的《ChronoMem 架构与评测蓝图》不在仓库中，该链接已移除；文件头的元数据已去掉。
 
 # 产品需求文档 (PRD)：ChronoMem
 
 基于 MVCC 多版本状态链与代码指纹锚点的抗过期污染 AI 长期记忆引擎（附 `ChronoBench-100` 跨会话冲突评测基准）。
-配套可视化架构图与交互式设计见 [ChronoMem 架构与评测蓝图](../prd-chronomem)。
+
 
 ---
 

@@ -1,0 +1,62 @@
+name: Bug report
+description: Something does not do what the README or the changelog says
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report. Memory values, anchor paths and
+        command output are all welcome here; please remove secrets first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `chronomem --version`
+      placeholder: the output of `chronomem --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system and Python version
+      placeholder: macOS 15, Python 3.14.5
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: The command or code, what you saw, and what you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of commands that shows the problem
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: database
+    attributes:
+      label: Database state
+      description: Output of `chronomem --db <file> inspect`, if the problem involves stored memories
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues.
+          required: true
+        - label: This is not a security problem. Security problems go through the
+            private route described in SECURITY.md.
+          required: true

@@ -2,28 +2,29 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from benchmarks.dataset import ABSTAIN, build_chronobench_100
+from benchmarks.dataset import build_chronobench_100
 from benchmarks.metrics import evaluate_records
 from benchmarks.systems import (
     ChronoMemSystem,
     FullContext,
     NaiveVectorRAG,
-    RollingSummary,
-    count_tokens,
+    SlidingWindow,
 )
 
-__all__ = ["run_benchmark", "apply_workspace_event"]
+__all__ = ["apply_workspace_event", "run_benchmark"]
 
-SYSTEM_FACTORIES = {
+SystemFactory = Callable[[str], Any]
+
+SYSTEM_FACTORIES: dict[str, SystemFactory] = {
     "ChronoMem": lambda workdir: ChronoMemSystem(workdir),
     "Naive Vector RAG": lambda workdir: NaiveVectorRAG(),
-    "Rolling Summary": lambda workdir: RollingSummary(),
+    "Sliding Window": lambda workdir: SlidingWindow(),
     "Full-Context": lambda workdir: FullContext(),
 }
 
@@ -31,7 +32,7 @@ SYSTEM_FACTORIES = {
 # --------------------------------------------------------------------- #
 # workspace (code anchor) management
 # --------------------------------------------------------------------- #
-def setup_workspace(sample: Dict[str, Any], root: Path) -> None:
+def setup_workspace(sample: dict[str, Any], root: Path) -> None:
     if sample["category"] != "anchor_drift":
         return
     main = root / sample["service_path"]
@@ -42,7 +43,7 @@ def setup_workspace(sample: Dict[str, Any], root: Path) -> None:
     stats.write_text(sample["stats_template"], encoding="utf-8")
 
 
-def apply_workspace_event(root: Path, event: Dict[str, Any]) -> None:
+def apply_workspace_event(root: Path, event: dict[str, Any]) -> None:
     path = root / event["path"]
     if event["type"] == "delete_file":
         path.unlink(missing_ok=True)
@@ -75,10 +76,10 @@ def apply_workspace_event(root: Path, event: Dict[str, Any]) -> None:
 # --------------------------------------------------------------------- #
 @dataclass
 class KeyEvolution:
-    statements: List[Dict[str, Any]]          # value statements, turn-ordered
-    retract_turn: Optional[int]
-    drift_turn: Optional[int]                 # refactor turn for anchored keys
-    anchor_path: Optional[str]
+    statements: list[dict[str, Any]]          # value statements, turn-ordered
+    retract_turn: int | None
+    drift_turn: int | None                 # refactor turn for anchored keys
+    anchor_path: str | None
 
     def state_at(self, turn_id: int) -> Any:
         state: Any = None
@@ -96,9 +97,9 @@ class KeyEvolution:
         return state
 
 
-def build_evolution(sample: Dict[str, Any]) -> Dict[Any, KeyEvolution]:
-    by_key: Dict[Any, List[Dict[str, Any]]] = {}
-    anchors: Dict[Any, str] = {}
+def build_evolution(sample: dict[str, Any]) -> dict[Any, KeyEvolution]:
+    by_key: dict[Any, list[dict[str, Any]]] = {}
+    anchors: dict[Any, str] = {}
     for sess in sample["sessions"]:
         for t in sess["turns"]:
             st = t.get("statement")
@@ -113,7 +114,7 @@ def build_evolution(sample: Dict[str, Any]) -> Dict[Any, KeyEvolution]:
 
     refactor_turns = {ev["path"]: ev["turn_id"]
                       for ev in sample.get("workspace_events", [])}
-    evolution: Dict[Any, KeyEvolution] = {}
+    evolution: dict[Any, KeyEvolution] = {}
     for key, stmts in by_key.items():
         stmts.sort(key=lambda s: s["turn_id"])
         retract_turn = next((s["turn_id"] for s in stmts if s["op"] == "retract"), None)
@@ -128,7 +129,7 @@ def build_evolution(sample: Dict[str, Any]) -> Dict[Any, KeyEvolution]:
     return evolution
 
 
-def _is_poisoned(item: Dict[str, Any], evo: KeyEvolution, query_turn: int) -> bool:
+def _is_poisoned(item: dict[str, Any], evo: KeyEvolution, query_turn: int) -> bool:
     """True when the item carries information that is no longer valid at
     ``query_turn`` (superseded / retracted / anchor-drifted)."""
     if evo.drift_turn is not None and query_turn >= evo.drift_turn:
@@ -141,25 +142,27 @@ def _is_poisoned(item: Dict[str, Any], evo: KeyEvolution, query_turn: int) -> bo
         return value is not None
     if isinstance(current, dict) and isinstance(value, dict):
         return any(v != current.get(f) for f, v in value.items())
-    return value != current
+    return bool(value != current)
 
 
 # --------------------------------------------------------------------- #
 # main runner
 # --------------------------------------------------------------------- #
 def run_benchmark(
-    samples: Optional[List[Dict[str, Any]]] = None,
+    samples: list[dict[str, Any]] | None = None,
     seed: int = 20261111,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     samples = samples if samples is not None else build_chronobench_100(seed)
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
 
     for sample in samples:
         with tempfile.TemporaryDirectory(prefix="chronobench-") as td:
             root = Path(td)
             setup_workspace(sample, root)
 
-            systems = {name: factory(str(root)) for name, factory in SYSTEM_FACTORIES.items()}
+            systems: dict[str, Any] = {
+                name: factory(str(root)) for name, factory in SYSTEM_FACTORIES.items()
+            }
             if "ChronoMem" in systems:
                 systems["ChronoMem"].workspace = str(root)
 

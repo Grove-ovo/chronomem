@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: Lint and type-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check .
+      - run: mypy
+
+  # The core promises to work without any optional dependency (FR-O05), so the
+  # matrix installs the dev tools only: tiktoken is absent on purpose.
+  test:
+    name: Tests (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        exclude:
+          - os: macos-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e ".[dev]"
+      - run: pytest --cov=chronomem --cov=benchmarks --cov-report=term --cov-report=xml
+      # NFR-M01 names two floors: 90% for the core package, 85% for everything
+      - run: |
+          coverage report --include="chronomem/*" --fail-under=90
+          coverage report --fail-under=85
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: coverage.xml
+          retention-days: 14
+
+  eval-extra:
+    name: Benchmark with the eval extra
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -e ".[dev,eval]"
+      - run: pytest tests/test_bench.py
+      # the token figures of a report are only comparable when the tokenizer is named
+      - run: chronomem bench --out bench-report
+      - run: grep -q "Token 计量：tiktoken" bench-report/chronobench_results.md
+
+  # What a user gets from a package index: one command, no third-party
+  # dependencies, nothing but the chronomem package (FR-O06).
+  package:
+    name: Build and try the distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: twine check dist/*
+      - name: The wheel contains the chronomem package and nothing else
+        run: |
+          python - <<'PY'
+          import glob
+          import zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          files = set(zipfile.ZipFile(wheel).namelist())
+          top_levels = {name.split("/")[0] for name in files}
+          name, version = wheel.split("/")[-1].split("-")[:2]
+          allowed = {"chronomem", f"{name}-{version}.dist-info"}
+          unexpected = top_levels - allowed
+          assert not unexpected, f"unexpected top-level entries in the wheel: {sorted(unexpected)}"
+          assert "chronomem/__init__.py" in files
+          print("wheel top levels:", sorted(top_levels))
+          PY
+      - name: The source distribution carries a runnable test suite
+        run: |
+          mkdir -p /tmp/from-sdist
+          tar -xzf dist/*.tar.gz -C /tmp/from-sdist
+          python -m venv /tmp/sdist-venv
+          cd /tmp/from-sdist/chronomem-* || exit
+          /tmp/sdist-venv/bin/python -m pip install -e ".[dev]"
+          /tmp/sdist-venv/bin/python -m pytest
+      - name: Install into a clean environment and run it from outside the checkout
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/python -m pip install dist/*.whl
+          cd /tmp || exit
+          /tmp/smoke/bin/chronomem --help
+          /tmp/smoke/bin/chronomem --db smoke.db add --entity user --slot db --value '"MySQL"' --turn 1
+          /tmp/smoke/bin/chronomem --db smoke.db add --entity user --slot db --value '"PostgreSQL"' --turn 4
+          /tmp/smoke/bin/chronomem --db smoke.db retrieve "user db"
+          /tmp/smoke/bin/chronomem --db smoke.db as-of 2
+          /tmp/smoke/bin/chronomem --db smoke.db inspect
+          /tmp/smoke/bin/chronomem visualize --demo --out timeline/index.html
+          # the benchmark harness ships with the repository, not with the wheel
+          if /tmp/smoke/bin/chronomem bench --out bench-out; then
+            echo "bench must explain that the harness is not installed"; exit 1
+          fi

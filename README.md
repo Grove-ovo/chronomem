@@ -1,145 +1,420 @@
 # ChronoMem
 
-**抗过期污染的时效状态与代码锚点 AI 长期记忆引擎** —— 基于 MVCC 多版本状态链、写入期四态冲突消解与代码指纹锚点的独立长期记忆库，附跨会话冲突评测基准 `ChronoBench-100`。
+[![CI](https://github.com/Grove-ovo/chronomem/actions/workflows/ci.yml/badge.svg)](https://github.com/Grove-ovo/chronomem/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Grove-ovo/chronomem/blob/main/LICENSE)
 
-> 现有开源 AI 记忆框架（早期 Mem0、朴素向量 RAG、滚动摘要）在数十轮跨会话场景下存在三大失真：
-> 1. **新旧状态并存污染**（Temporal State Poisoning）—— 向量检索同时召回新旧两条高相似度记录，Agent 依据过期事实做出错误决策；
-> 2. **局部修改丢失细节**（Partial Update Loss）—— "只改超时时间、其余不变"后，扁平文本记忆要么丢字段、要么分裂成矛盾碎片；
-> 3. **外部代码漂移记忆失效**（External Anchor Drift）—— 记忆绑定的函数签名已被重构/删除，记忆库毫无察觉地继续注入失效路径。
->
-> ChronoMem 用**数据库级不变量**逐一根治这三类问题。
+**给 AI Agent 的长期记忆引擎。** 每条记忆都带版本和生效区间，Agent 因此分得清三件事：
+现在什么是真的、过去什么是真的、哪些记忆不该再用。
 
----
+ChronoMem 是一个零第三方依赖的 Python 库，数据保存在单个 SQLite 文件里。
 
-## 核心能力
+## 它解决什么问题
 
-| 模块 | 实现 | 关键性质 |
-|---|---|---|
-| **M1** MVCC 存储引擎 (`chronomem/store.py`) | SQLite `memory_atoms` 多版本表 | 任意操作序列后，同一 `(namespace, entity, slot)` **至多 1 条 `active` 记录**（partial unique index 数据库级强制）；`supersedes`/`superseded_by` 双向链完整可回溯 |
-| **M2** 四态冲突消解器 (`chronomem/resolver.py`) | `ADD` / `SUPERSEDE` / `MERGE_PARTIAL` / `RETRACT` | 单事务原子版本链转移；字典子集输入自动深度增量合并，未提及字段零丢失 |
-| **M3** 锚点联动失效检测 (`chronomem/anchor_watcher.py`) | 文件 / Python AST 符号 SHA256 指纹 | 文件删除、符号消失、内容哈希变化 → 自动转 `anchor_drifted`，检索前自动扫描 |
-| **M4** 时效感知检索器 (`chronomem/retriever.py`) | FTS5（中文二元分词 + 英文轻量词干）BM25 ⊕ `(entity, slot)` 精确匹配 ⊕ token 重叠 | **硬性过滤 `status != 'active'`**（结构性零污染）；`retracted`/`anchor_drifted` 以显式 notice 返回辅助拒答；`retrieve_as_of(turn)` 按 MVCC 可见性窗口精确还原任意历史轮次 |
-| **M5** ChronoBench-100 + CLI (`benchmarks/` & `chronomem/cli.py`) | 100 组多会话冲突演化样本 × 5 大类；三大对照基线 | 确定性可复现（固定种子）；污染逐条 ground-truth 审计 |
+会话跨越几十轮之后，扁平的记忆库会出现三类失真：
 
-## ChronoBench-100 实测结果
-
-四套系统观察同一条多会话对话流（结构化 statement 元数据对全部系统同等可见，
-隔离记忆管理能力、排除 NLU 差异），160 条评测查询：
-
-| 系统 | Temporal_State_Acc ↑ | Stale_Poisoning_Rate ↓ | Slot_Merge_F1 ↑ | Abstention_Acc ↑ | As_Of_Acc ↑ | 平均上下文 Tokens/查询 |
-|---|---|---|---|---|---|---|
-| **ChronoMem** | **100.0%** | **0.0%** | **100.0%** | **100.0%** | **100.0%** | **13** |
-| Full-Context | 100.0% | 58.5% | 100.0% | 66.7% | 100.0% | 47 |
-| Rolling Summary | 100.0% | 56.4% | 91.4% | 66.7% | 0.0% | 43 |
-| Naive Vector RAG | 10.0% | 58.6% | 36.3% | 0.0% | 50.0% | 76 |
-
-* ChronoMem 将过期记忆污染率压降至 **0.0%**（结构性的：当前态检索只可能返回 `active` 记录）；
-* Naive Vector RAG 在 3~5 次跨会话改口后最新状态准确率仅 **10%**（新旧切块相似度打平，召回被旧版本支配）；
-* Rolling Summary 无时间轴（时间旅行问答 **0%**），摘要窗口丢弃早期配置字段（Slot_Merge_F1 降至 91.4%）；
-* Full-Context 精度打平但污染 58.5%，且**无法感知代码漂移**（拒答率仅 66.7%）。
-
-完整报告：[reports/chronobench_results.md](reports/chronobench_results.md)（含分项方法说明、分类别表现、污染审计明细）。
-
-### 数据集构成（5 大类 × 20 组）
-
-| 类别 | 考察能力 |
+| 失真 | 表现 |
 |---|---|
-| `reversal` | 单属性跨会话 3~5 次反转后只采纳最新 `active` 状态 |
-| `partial_update` | 多字段配置局部增量修改，未提及字段零丢失（`MERGE_PARTIAL`） |
-| `retraction` | 显式撤销 / 从未提及槽位的正确拒答 |
-| `as_of` | `valid_from_turn ≤ t < valid_to_turn` 窗口精确时间旅行 |
-| `anchor_drift` | 重构（重命名符号 / 删除方法 / 删除文件）后拒绝引用失效记忆，且不误伤存活锚点 |
+| 新旧并存 | 改过的设置，新旧两条记录一起被召回，Agent 按过期的那条行动 |
+| 局部修改丢细节 | “只改超时时间，其余不变”之后，未提到的字段丢失 |
+| 代码变了记忆没变 | 记忆绑定的函数已被重构或删除，记忆库照旧把它交给 Agent |
+
+## 三个保证
+
+| 保证 | 含义 | 靠什么保证 |
+|---|---|---|
+| 单一现行 | 同一个 `(namespace, entity, slot)` 至多一条现行记忆 | 数据库的部分唯一索引，绕过本库直接写 SQL 也违反不了 |
+| 零过期泄露 | 当前态检索只返回现行记忆 | 检索时的硬性过滤；已撤销或已漂移的槽位以 notice 提示拒答 |
+| 可回溯 | 每个版本都保留生效区间，时间旅行能还原任意历史轮次 | 多版本存储；时间不能倒退，同一键的生效区间不重叠 |
+
+## 现在做到哪一步
+
+当前版本（v0.2）是**可信内核**：可以在代码里嵌入的库，加上一个命令行工具。
+
+还没有做的，按计划顺序：
+
+- **v0.3 Agent 接入**：MCP server、检索命中时惰性校验锚点、槽位对齐。
+- **v0.4 会自己记**：从对话里自动抽取记忆。
+- **v0.5 记得准**：语义与向量检索。
+- **v0.6 可治理**：删除、授权、审计、服务模式。
+
+完整的需求与验收标准见 [PRD v2.0](https://github.com/Grove-ovo/chronomem/blob/main/docs/requirements/ChronoMem_PRD_v2.0.md)。
+
+## 安装
+
+需要 Python 3.11 或更高版本，其 SQLite 要带 FTS5 扩展（官方构建自带）。
+
+```bash
+pip install -e ".[dev]"
+```
+
+运行和测试都只需要标准库。`[dev]` 带上测试与静态检查用的工具；`[eval]` 带上 `tiktoken`，
+评测用它统计 token。
 
 ## 快速开始
 
+命令行的数据默认写入当前目录的 `chronomem.db`。下面每一段输出都是实际运行的结果。
+
+### 写入：四态消解
+
+每次写入都会和该键的现行记忆比较，落到四种结果之一。
+
 ```bash
-# 无第三方运行时依赖（Python ≥ 3.10 标准库即可），pytest 用于测试
-pip install -e .
-
-# 写入与四态消解
 chronomem add --entity user --slot db --value '"MySQL"' --turn 1
-chronomem add --entity user --slot db --value '"PostgreSQL"' --turn 4   # SUPERSEDE
-chronomem add --entity svc --slot retry_config \
-  --value '{"timeout_s": 30}' --turn 5                                  # MERGE_PARTIAL（其余字段自动保留）
-chronomem retract --entity user --slot plan --turn 6                    # RETRACT
+chronomem add --entity user --slot plan --value '"pro"' --turn 2
+chronomem add --entity svc --slot retry_config --value '{"timeout_s": 15, "retries": 3, "backoff_s": 1}' --turn 2
+chronomem add --entity user --slot db --value '"PostgreSQL"' --turn 4
+```
 
-# 当前态零污染检索（retracted/anchor_drifted 槽位给出显式 notice）
+前三条是 `ADD`（该键还没有记忆），第四条是 `SUPERSEDE`（整体覆盖，旧版本转为 `stale`）。
+新值只包含旧值的部分字段时，走 `MERGE_PARTIAL`，没提到的字段保留：
+
+```bash
+chronomem add --entity svc --slot retry_config --value '{"timeout_s": 30}' --turn 5
+```
+
+```text
+[MERGE_PARTIAL] default/svc/retry_config atom #5 → merged snapshot: {"timeout_s": 30, "retries": 3, "backoff_s": 1}
+invariant_violations: none
+```
+
+`--turn` 是这条记忆开始生效的轮次，由调用方给出。
+
+```bash
+chronomem retract --entity user --slot plan --turn 6
+```
+
+```text
+[RETRACT] atom #2 → retracted at turn 6
+invariant_violations: none
+```
+
+### 检索：只返回现行记忆
+
+```bash
 chronomem retrieve "user 的数据库是什么" --entity user --slot db
+```
 
-# 时间旅行：还原第 3 轮时的世界状态
-chronomem as-of 3 "user db"
+```text
+  #4 [active] user/db = "PostgreSQL" (turn 4→∞, score 2.019, token_overlap,fts,entity_match,slot_match)
+poisoning_ratio: 0.000
+```
 
-# 代码锚点绑定与漂移检测
-chronomem add --entity svc --slot refund_entry --value '{"entry": "RefundService.process"}' \
-  --anchor "src/payment.py::RefundService.process" --workspace .
+`--entity` 和 `--slot` 提高该键的排序权重，不是过滤条件。查询碰到一个已撤销的槽位时，
+它不会出现在结果里，而是作为 notice 提示调用方拒答或重新核实：
+
+```bash
+chronomem retrieve "user plan pro"
+```
+
+```text
+  #4 [active] user/db = "PostgreSQL" (turn 4→∞, score 0.533, token_overlap,fts)
+  ⚠ notice [retracted] user/plan (atom #2) — 该槽位不可作答，应拒答/重新核实
+poisoning_ratio: 0.000
+```
+
+槽位被撤销后又写入了新的记忆，它就重新可以作答，不再出现 notice。
+
+### 时间旅行
+
+还原某一轮的完整世界状态：
+
+```bash
+chronomem as-of 2
+```
+
+```text
+  #3 svc/retry_config = {"timeout_s": 15, "retries": 3, "backoff_s": 1} (live at turn 2: 2→5)
+  #1 user/db = "MySQL" (live at turn 2: 1→4)
+  #2 user/plan = "pro" (live at turn 2: 2→6)
+```
+
+只看某个键：
+
+```bash
+chronomem as-of 2 --entity user --slot db
+```
+
+```text
+  #1 user/db = "MySQL" (live at turn 2: 1→4)
+```
+
+生效区间是左闭右开的：`1→4` 表示第 1、2、3 轮有效，第 4 轮起由新版本接替。
+
+### 时间不能倒退
+
+新版本的生效轮次不能早于同一键上任何已有版本：
+
+```bash
+chronomem add --entity user --slot db --value '"Oracle"' --turn 3    # 退出码 4
+```
+
+```text
+error: turn 3 is earlier than turn 4, at which the active version of 'default/user/db' became valid
+```
+
+这条命令以退出码 4 结束，库里没有写入任何内容。
+
+### 代码锚点
+
+记忆可以绑定到工作区里的一个文件，或文件里的一个 Python 符号。绑定时记下它的 SHA256 指纹，
+之后可以检查它有没有变。先把下面这个文件准备出来：
+
+```python
+from pathlib import Path
+
+Path("src").mkdir(exist_ok=True)
+Path("src/payment.py").write_text(
+    "class RefundService:\n"
+    "    def process(self, amount):\n"
+    "        return -amount\n",
+    encoding="utf-8",
+)
+```
+
+绑定并检查。锚点路径是相对工作区的，`--workspace` 指定工作区根目录：
+
+```bash
+chronomem add --entity svc --slot refund_entry --value '{"entry": "RefundService.process"}' --turn 7 --anchor "src/payment.py::RefundService.process" --workspace .
 chronomem verify-anchors .
+```
 
-# 检视版本链
+```text
+  [OK     ] atom #6 ← src/payment.py::RefundService.process
+invariant_violations: none
+```
+
+假设之后代码被重构，方法改了名：
+
+```python
+from pathlib import Path
+
+Path("src/payment.py").write_text(
+    "class RefundService:\n"
+    "    def execute(self, amount):\n"
+    "        return -amount\n",
+    encoding="utf-8",
+)
+```
+
+再检查一次，这条记忆被标为 `anchor_drifted`：
+
+```bash
+chronomem verify-anchors .
+```
+
+```text
+  [DRIFTED] atom #6 ← src/payment.py::RefundService.process (symbol_missing)
+invariant_violations: none
+```
+
+漂移的记忆不再作为检索结果返回：
+
+```bash
+chronomem retrieve "refund_entry" --entity svc --slot refund_entry
+```
+
+```text
+no active records matched.
+  ⚠ notice [anchor_drifted] svc/refund_entry (atom #6) — 该槽位不可作答，应拒答/重新核实
+poisoning_ratio: 0.000
+```
+
+把改动撤销，再检查一次，会为这个键新建一条现行记忆，漂移的那个版本保持原样：
+
+```python
+from pathlib import Path
+
+Path("src/payment.py").write_text(
+    "class RefundService:\n"
+    "    def process(self, amount):\n"
+    "        return -amount\n",
+    encoding="utf-8",
+)
+```
+
+```bash
+chronomem verify-anchors .
+```
+
+```text
+  [OK     ] atom #7 ← src/payment.py::RefundService.process (anchor_restored)
+invariant_violations: none
+```
+
+关于锚点，有三点需要知道：
+
+- **`verify-anchors` 是一次显式扫描。`retrieve` 不会校验锚点。** 两次扫描之间，已经漂移的记忆
+  仍会被检索到。检索命中时自动校验计划在 v0.3 实现。
+- 读不了的文件（权限不足、源码有语法错误、源码超过约 8 MiB 因而不去解析）记为 `unknown`，记忆的状态保持不变。
+  读错误不是漂移。
+- 锚点必须解析到工作区内部。绝对路径、`..`、指向工作区外的符号链接都会在读取任何文件之前被拒绝；
+  绑定时目标文件或符号必须已经存在。
+
+### 检视版本链
+
+```bash
 chronomem inspect
 ```
 
-`inspect` 输出示例：
+```text
+7 atoms across 4 version chains (invariant violations: none)
 
-```
+[default] svc · refund_entry
+  #6    anchor_drifted t7→7    {"entry": "RefundService.process"}
+  #7    active         t7→∞    {"entry": "RefundService.process"}
+
+[default] svc · retry_config
+  #3    stale          t2→5    {"timeout_s": 15, "retries": 3, "backoff_s": 1} superseded_by #5
+  #5    active         t5→∞    {"timeout_s": 30, "retries": 3, "backoff_s": 1} supersedes #3
+
 [default] user · db
-  #1    stale          t1→4    "MySQL"          superseded_by #5
-  #5    PostgreSQL     active  t4→∞             supersedes #1
+  #1    stale          t1→4    "MySQL" superseded_by #4
+  #4    active         t4→∞    "PostgreSQL" supersedes #1
+
+[default] user · plan
+  #2    retracted      t2→6    "pro"
 ```
 
-## 可视化器
+每个命令在写入后都会检查不变量。加上 `--strict`，发现违例时以退出码 5 结束。
+
+### 退出码
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 运行错误（例如数据库打不开） |
+| 2 | 用法错误 |
+| 3 | 什么都没做（例如要撤销的槽位没有现行记忆） |
+| 4 | 请求被拒绝（时间倒退，或锚点不可用） |
+| 5 | 发现不变量违例（仅在给出 `--strict` 时） |
 
 ```bash
-chronomem visualize --demo            # 内置演示数据 → visualizer/index.html
-chronomem visualize --db my.db        # 渲染你自己的记忆库
+chronomem retract --entity user --slot plan --turn 8    # 退出码 3
 ```
 
-生成**自包含**的 `visualizer/index.html`（零外部资源，离线可用）：每条
-`(namespace, entity, slot)` 版本链渲染为一条时间轴 lane，版本段按生命周期着色
-（`active` 绿 / `stale` 灰 / `retracted` 红 / `anchor_drifted` 橙），支持
-namespace 过滤、entity/值搜索与悬停详情（value JSON、锚点路径、supersedes 链）。
+```text
+[RETRACT] no active atom for default/user/plan — nothing to retract
+```
+
+`--db` 是全局选项，要放在子命令之前：
+
+```bash
+chronomem --db my.db inspect
+```
+
+## 在代码里使用
+
+```python
+from chronomem.resolver import ConflictResolver
+from chronomem.retriever import Retriever
+from chronomem.store import MemoryStore, TimeOrderError
+
+store = MemoryStore("chronomem.db")  # 默认路径与命令行相同
+resolver = ConflictResolver(store)
+retriever = Retriever(store)
+
+resolver.write("user", "lang", "Python", turn_id=9)
+resolver.write("user", "lang", "Rust", turn_id=10)  # SUPERSEDE
+try:
+    resolver.write("user", "lang", "Go", turn_id=5)  # 早于现行版本的生效轮次
+except TimeOrderError as error:
+    print(error)
+
+current = retriever.retrieve_current("user lang")
+print(current.top.atom.value)                                     # Rust
+print(retriever.retrieve_as_of(9, "user lang").top.atom.value)    # Python
+store.close()
+```
+
+`MemoryStore` 可以在多个线程里共用。同一个数据库文件也可以被多个进程同时打开：
+写入由 SQLite 串行化，遇到写锁会等待并重试；关闭时做检查点，数据库恢复成单个自包含的文件。
+
+进程在写入中途被杀，不会留下半写的状态：已提交的写入都在，没提交的什么都没有。测试里用 `SIGKILL`
+直接杀死写到一半的进程来验证这一点。断电时数据库同样不会损坏，但在默认的 `synchronous=NORMAL` 下，
+最后几次提交可能丢失。
+
+## 时间轴可视化
+
+```bash
+chronomem visualize --demo
+chronomem --db chronomem.db visualize
+```
+
+```text
+visualizer written: visualizer/index.html (9 atoms embedded)
+```
+
+生成的是自包含的 `visualizer/index.html`，不加载任何外部资源。每条版本链是一条时间轴，
+版本段按状态着色（`active` 绿、`stale` 灰、`retracted` 红、`anchor_drifted` 橙），
+可以按 namespace 过滤、按实体和值搜索、悬停查看详情。
+
+## ChronoBench-100
+
+随仓库附带一个确定性评测：100 组多会话冲突演化样本（5 类各 20 组）、160 条查询，
+对比四套记忆系统。完整报告见 [reports/chronobench_results.md](https://github.com/Grove-ovo/chronomem/blob/main/reports/chronobench_results.md)。
+
+| 系统 | Temporal_State_Acc ↑ | Stale_Poisoning_Rate ↓ | Slot_Merge_F1 ↑ | Abstention_Acc ↑ | As_Of_Acc ↑ | 平均上下文 Tokens/查询 ↓ |
+|---|---|---|---|---|---|---|
+| **ChronoMem** | **100.0%** | **0.0%** | **100.0%** | **100.0%** | **100.0%** | **7** |
+| Full-Context | 100.0% | 58.5% | 100.0% | 66.7% | 100.0% | 47 |
+| Sliding Window | 100.0% | 56.4% | 91.4% | 66.7% | 0.0% | 43 |
+| Naive Vector RAG | 10.0% | 58.6% | 36.3% | 0.0% | 50.0% | 76 |
+
+### 评测方法与局限
+
+- **四套系统都是规则系统**，全程没有调用语言模型。这个评测衡量的是记忆管理，不衡量模型能力。
+- 对话的每一轮都附带结构化的 statement 元数据（实体、槽位、值、操作），对四套系统同等可见。
+  所以它**不衡量**“从一段自然对话里抽取出记忆”的能力。
+- 作答时直接使用查询给出的 `(entity, slot)`，也就是标准答案里的键，所以**不衡量**检索的质量。
+  这些数字不是检索评测；去掉这个输入是 v0.3 的 ChronoBench v2（PRD FR-E01）。
+- 样本由模板程序化生成，比真实对话简单、规整。结论只说明在这套合成数据上的差别，不能外推为
+  生产环境的效果。
+- Token 数用 `tiktoken` 的 `cl100k_base` 统计；没有安装 `tiktoken` 时报告会改用离线近似，并注明。
+- ChronoMem 的 0.0% 污染率是结构性的：当前态检索只可能返回现行记忆。它是设计保证加测试确认，
+  不是统计意义上的优势。
+- 其余三套系统是为对照而写的简化实现，代表三类常见做法（全量上下文、近期窗口、向量检索），
+  不是这些做法的最优形态。其中 Sliding Window 不调用模型做摘要，只保留最近 3 个会话的记录；
+  Naive Vector RAG 用的是 TF-IDF 稀疏向量（词法），不是嵌入模型。
+
+这些说明同样写在生成的报告里，报告单独流传时读者也能看到。
 
 ## 项目结构
 
-```
+```text
 chronomem/
-  store.py           # M1: MVCC 存储引擎 + 单一 active 不变量（partial unique index）
-  resolver.py        # M2: 四态冲突消解状态机
-  anchor_watcher.py  # M3: 文件/AST 符号指纹锚点联动失效检测
-  retriever.py       # M4: 时效感知混合检索 + as_of 时间旅行
-  tokenizer.py       # 中文二元分词 + 英文轻量词干（双端一致）
-  visualizer.py      # 版本链时间轴 HTML 生成器
-  cli.py             # add / retract / retrieve / as-of / verify-anchors / inspect / bench / visualize
-benchmarks/
-  dataset.py         # ChronoBench-100 确定性生成器（5 大类 × 20 组）
-  systems.py         # ChronoMem + 3 基线（Naive Vector RAG / Rolling Summary / Full-Context）
-  metrics.py         # 四大指标确定性计算
-  runner.py          # 评测编排 + ground-truth 演化账本（污染审计）
-  report.py          # reports/chronobench_results.md 生成
-  data/chronobench_100.json
-reports/chronobench_results.md
-visualizer/index.html
-tests/               # 74 项单测（含 500 步随机操作风暴 + 6 线程并发不变量校验）
+  store.py           # MVCC 存储、时间轴守卫、全文索引、多进程安全
+  resolver.py        # 四态冲突消解
+  retriever.py       # 当前态检索与时间旅行
+  anchor_watcher.py  # 锚点路径约束与漂移检测
+  tokenizer.py       # 中文二元分词与英文轻量词干
+  visualizer.py      # 时间轴页面
+  cli.py             # 命令行
+benchmarks/          # ChronoBench-100（随仓库发布，不进安装包）
+tests/               # 单元测试与 README 冒烟测试
+docs/requirements/   # PRD（v2.0 现行，v1.0 归档）
+docs/plan/           # 改造清单
+.github/             # CI、issue 与 PR 模板
 ```
 
-## 测试与复现
+## 测试与检查
 
 ```bash
-pytest tests/ -q                 # 74 passed
-chronomem bench                  # 全量 100 组四基线评测 → reports/
-chronomem bench --samples 10     # 快速子集冒烟
+pytest
+pytest --cov=chronomem --cov=benchmarks
+ruff check .
+mypy
 ```
 
-MVCC 不变量在任何操作序列下成立，由三层共同保证：
+`tests/test_readme.py` 会把本页面里的命令逐条运行，并核对其中的输出和评测数字与仓库一致。
 
-1. **数据库层**：`CREATE UNIQUE INDEX uq_one_active_per_key ON memory_atoms(namespace, entity, slot) WHERE status='active'`；
-2. **事务层**：`MemoryStore.supersede()` 在单事务内完成 关闭旧窗口 → 插入新 active → 回填 `superseded_by`；
-3. **校验层**：`verify_invariants()` 检查单一 active、窗口闭合、链双向一致，单测在每步随机操作后断言。
+## 参与贡献
 
-## 研发流程（Issue → Branch → PR → Merge）
+见 [CONTRIBUTING.md](https://github.com/Grove-ovo/chronomem/blob/main/CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](https://github.com/Grove-ovo/chronomem/blob/main/CODE_OF_CONDUCT.md) 和
+[SECURITY.md](https://github.com/Grove-ovo/chronomem/blob/main/SECURITY.md)。版本变更记录在 [CHANGELOG.md](https://github.com/Grove-ovo/chronomem/blob/main/CHANGELOG.md)。
 
-本项目严格遵循 Issue-Driven Development，全部功能经 GitHub PR 合入 `main`，
-见 [Issues](https://github.com/Grove-ovo/chronomem/issues) 与
-[Pull Requests](https://github.com/Grove-ovo/chronomem/pulls)：
+## 研发记录
+
+v0.1 的功能经 GitHub PR 合入 `main`：
 
 | Issue | 内容 | PR |
 |---|---|---|
@@ -152,4 +427,4 @@ MVCC 不变量在任何操作序列下成立，由三层共同保证：
 
 ## License
 
-MIT
+[MIT](https://github.com/Grove-ovo/chronomem/blob/main/LICENSE)

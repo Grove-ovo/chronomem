@@ -8,8 +8,10 @@ on NLU — the benchmark isolates memory management, not extraction quality):
                         + temporal hybrid retriever (this project).
 ``NaiveVectorRAG``    — every statement is a chunk in a TF-IDF vector store;
                         Top-K cosine recall, no version/time awareness.
-``RollingSummary``    — per-session digests kept in a bounded window; older
-                        digests are discarded (information loss by design).
+``SlidingWindow``     — the statements of the last three sessions, kept as
+                        they are; older sessions are discarded. Despite
+                        standing in for rolling summaries, it summarizes
+                        nothing: there is no model to summarize.
 ``FullContext``       — the whole conversation is scanned at answer time;
                         perfect recall, maximal context & poisoning.
 
@@ -22,16 +24,24 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from chronomem.anchor_watcher import AnchorWatcher, compute_anchor_fingerprint
-from chronomem.resolver import ConflictResolver, Resolution
+from chronomem.resolver import ConflictResolver
 from chronomem.retriever import Retriever, make_summary_text
 from chronomem.store import MemoryStore
 from chronomem.tokenizer import normalize_tokens
 
-__all__ = ["Answer", "ChronoMemSystem", "NaiveVectorRAG", "RollingSummary",
-           "FullContext", "count_tokens"]
+__all__ = [
+    "TOKENIZER",
+    "TOKENIZER_IS_APPROXIMATE",
+    "Answer",
+    "ChronoMemSystem",
+    "FullContext",
+    "NaiveVectorRAG",
+    "SlidingWindow",
+    "count_tokens",
+]
 
 # --------------------------------------------------------------------- #
 # token metering
@@ -40,10 +50,15 @@ try:  # real BPE tokenization when tiktoken is available
     import tiktoken
 
     _ENC = tiktoken.get_encoding("cl100k_base")
+    TOKENIZER = f"tiktoken {tiktoken.__version__} / cl100k_base"
+    TOKENIZER_IS_APPROXIMATE = False
 
     def count_tokens(text: str) -> int:
         return len(_ENC.encode(text))
 except Exception:  # pragma: no cover — offline fallback meter
+    TOKENIZER = "离线近似（CJK 字符数 + 拉丁词数）"
+    TOKENIZER_IS_APPROXIMATE = True
+
     def count_tokens(text: str) -> int:
         import re
 
@@ -55,11 +70,11 @@ except Exception:  # pragma: no cover — offline fallback meter
 @dataclass
 class Answer:
     abstained: bool
-    reason: Optional[str]  # retracted | no_evidence | anchor_drifted
+    reason: str | None  # retracted | no_evidence | anchor_drifted
     value: Any = None
-    slots: Optional[Dict[str, Any]] = None
-    context: List[Dict[str, Any]] = field(default_factory=list)
-    meta: Dict[str, Any] = field(default_factory=dict)
+    slots: dict[str, Any] | None = None
+    context: list[dict[str, Any]] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def context_tokens(self) -> int:
@@ -67,7 +82,7 @@ class Answer:
 
 
 def _ctx_item(source: str, turn_id: int, entity: str, slot: str,
-              value: Any, text: str) -> Dict[str, Any]:
+              value: Any, text: str) -> dict[str, Any]:
     return {
         "source": source,
         "turn_id": turn_id,
@@ -92,9 +107,9 @@ class ChronoMemSystem:
         self.resolver = ConflictResolver(self.store, namespace="bench")
         self.retriever = Retriever(self.store)
         self.watcher = AnchorWatcher(self.store)
-        self.workspace: Optional[str] = None
+        self.workspace: str | None = None
 
-    def ingest_turn(self, turn: Dict[str, Any], workspace_root: str) -> None:
+    def ingest_turn(self, turn: dict[str, Any], workspace_root: str) -> None:
         self.workspace = workspace_root
         st = turn.get("statement")
         if not st:
@@ -106,22 +121,20 @@ class ChronoMemSystem:
         anchor_sha = None
         if anchor_path:
             anchor_sha = compute_anchor_fingerprint(workspace_root, anchor_path)
-        result = self.resolver.write(
+        self.resolver.write(
             st["entity"], st["slot"], st["value"], turn["turn_id"],
             source_turn_id=f"s{turn['session_id']}-t{turn['turn_id']}",
             anchor_path=anchor_path,
             anchor_sha256=anchor_sha,
         )
-        if result.new_atom is not None:
-            # index the *final* atom value (merged snapshot for MERGE_PARTIAL)
-            atom = result.new_atom
-            self.retriever.index_atom(atom)
+        # the store indexes every written version itself (merged snapshot
+        # included), so there is nothing left to do here
 
     def end_session(self, session_id: int) -> None:  # uniform interface
         pass
 
-    def answer(self, query: Dict[str, Any], workspace_root: str) -> Answer:
-        # PRD §3.3: verify anchors *before* retrieval
+    def answer(self, query: dict[str, Any], workspace_root: str) -> Answer:
+        # FR-A02 (PRD v2.0): verify anchors *before* retrieval
         self.watcher.verify_anchors(workspace_root, namespace="bench")
 
         if query["type"] == "as_of":
@@ -160,7 +173,7 @@ class ChronoMemSystem:
                              make_summary_text(s.atom.entity, s.atom.slot,
                                                s.atom.value))
                    for s in res.results]
-        if active.key not in {(s.atom.entity, s.atom.slot) for s in res.results}:
+        if active.key not in {s.atom.key for s in res.results}:
             # guarantee the authoritative atom itself is in the audited context
             context.insert(0, _ctx_item(
                 "atom", active.valid_from_turn, active.entity, active.slot,
@@ -185,10 +198,10 @@ class NaiveVectorRAG:
     THRESHOLD = 0.05
 
     def __init__(self) -> None:
-        self.chunks: List[Dict[str, Any]] = []
+        self.chunks: list[dict[str, Any]] = []
         self._dirty = True
 
-    def ingest_turn(self, turn: Dict[str, Any], workspace_root: str) -> None:
+    def ingest_turn(self, turn: dict[str, Any], workspace_root: str) -> None:
         st = turn.get("statement")
         if not st:
             return
@@ -211,7 +224,7 @@ class NaiveVectorRAG:
         if not self._dirty:
             return
         token_sets = [Counter(normalize_tokens(c["text"])) for c in self.chunks]
-        df: Counter = Counter()
+        df: Counter[str] = Counter()
         for ts in token_sets:
             df.update(ts.keys())
         n = len(self.chunks)
@@ -223,9 +236,8 @@ class NaiveVectorRAG:
             self._vecs.append({t: v / norm for t, v in vec.items()})
         self._dirty = False
 
-    def answer(self, query: Dict[str, Any], workspace_root: str) -> Answer:
+    def answer(self, query: dict[str, Any], workspace_root: str) -> Answer:
         self._build()
-        from chronomem.retriever import flatten_value
 
         hints = f"{query.get('entity', '')} {query.get('slot', '')}"
         qtok = Counter(normalize_tokens(query["text"] + " " + hints))
@@ -254,19 +266,19 @@ class NaiveVectorRAG:
 
 
 # ===================================================================== #
-# Baseline 2: Rolling Summary
+# Baseline 2: Sliding Window
 # ===================================================================== #
-class RollingSummary:
-    """Bounded window of per-session digests; older sessions are discarded."""
+class SlidingWindow:
+    """The last few sessions, kept verbatim; older sessions are discarded."""
 
-    name = "Rolling Summary"
+    name = "Sliding Window"
     WINDOW = 3
 
     def __init__(self) -> None:
-        self.digests: List[Dict[str, Any]] = []
-        self._buffer: List[Dict[str, Any]] = []
+        self.digests: list[dict[str, Any]] = []
+        self._buffer: list[dict[str, Any]] = []
 
-    def ingest_turn(self, turn: Dict[str, Any], workspace_root: str) -> None:
+    def ingest_turn(self, turn: dict[str, Any], workspace_root: str) -> None:
         st = turn.get("statement")
         if st:
             self._buffer.append({
@@ -283,10 +295,10 @@ class RollingSummary:
             if len(self.digests) > self.WINDOW:
                 self.digests = self.digests[-self.WINDOW:]
 
-    def _items(self) -> List[Dict[str, Any]]:
+    def _items(self) -> list[dict[str, Any]]:
         return [it for d in self.digests for it in d["items"]]
 
-    def answer(self, query: Dict[str, Any], workspace_root: str) -> Answer:
+    def answer(self, query: dict[str, Any], workspace_root: str) -> Answer:
         items = [it for it in self._items()
                  if it["entity"] == query.get("entity")
                  and it["slot"] == query.get("slot")]
@@ -299,7 +311,7 @@ class RollingSummary:
             return Answer(True, "retracted", context=context)
         if query.get("expected_slots") is not None:
             # field-wise merge of everything surviving the window
-            slots: Dict[str, Any] = {}
+            slots: dict[str, Any] = {}
             for it in sorted(items, key=lambda it: it["turn_id"]):
                 if it["op"] in ("set", "partial") and isinstance(it["value"], dict):
                     slots.update(it["value"])
@@ -309,7 +321,8 @@ class RollingSummary:
             return Answer(False, None, value=latest["value"], context=context)
         value = latest["value"] if latest["op"] != "partial" else None
         if value is None:  # latest mention was a partial patch — find last full
-            for it in reversed(sorted(items, key=lambda it: it["turn_id"])):
+            # reversed() after the sort keeps this baseline's exact tie order
+            for it in reversed(sorted(items, key=lambda it: it["turn_id"])):  # noqa: C413
                 if it["op"] == "set":
                     value = it["value"]
                     break
@@ -328,9 +341,9 @@ class FullContext:
     name = "Full-Context"
 
     def __init__(self) -> None:
-        self.statements: List[Dict[str, Any]] = []
+        self.statements: list[dict[str, Any]] = []
 
-    def ingest_turn(self, turn: Dict[str, Any], workspace_root: str) -> None:
+    def ingest_turn(self, turn: dict[str, Any], workspace_root: str) -> None:
         st = turn.get("statement")
         if st:
             self.statements.append({
@@ -343,7 +356,7 @@ class FullContext:
     def end_session(self, session_id: int) -> None:
         pass
 
-    def answer(self, query: Dict[str, Any], workspace_root: str) -> Answer:
+    def answer(self, query: dict[str, Any], workspace_root: str) -> Answer:
         horizon = query.get("as_of_turn", query["turn_id"]) \
             if query["type"] == "as_of" else query["turn_id"]
         key_stmts = [s for s in self.statements
@@ -364,7 +377,7 @@ class FullContext:
             best = max(effective, key=lambda s: s["turn_id"])
             value = best["value"]
             if query.get("expected_slots") is not None:
-                slots: Dict[str, Any] = {}
+                slots: dict[str, Any] = {}
                 for s in sorted(effective, key=lambda s: s["turn_id"]):
                     if isinstance(s["value"], dict):
                         slots.update(s["value"])

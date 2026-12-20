@@ -1,4 +1,4 @@
-"""M2 — write-path 4-state conflict resolution state machine (PRD §3.2).
+"""Write-path 4-state conflict resolution state machine (PRD v2.0, FR-W01).
 
 When a new conversation turn ``Turn_t`` produces a candidate state change,
 :class:`ConflictResolver` compares it against the current ``active`` record
@@ -23,14 +23,14 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any
 
 from chronomem.store import Atom, MemoryStore
 
 __all__ = ["ConflictResolver", "Resolution", "ResolutionResult", "deep_merge"]
 
 
-class Resolution(str, enum.Enum):
+class Resolution(enum.StrEnum):
     ADD = "ADD"
     SUPERSEDE = "SUPERSEDE"
     MERGE_PARTIAL = "MERGE_PARTIAL"
@@ -45,8 +45,8 @@ class ResolutionResult:
     namespace: str
     entity: str
     slot: str
-    old_atom: Optional[Atom]
-    new_atom: Optional[Atom]  # None for RETRACT
+    old_atom: Atom | None
+    new_atom: Atom | None  # None for RETRACT
     merged_value: Any = None  # set for MERGE_PARTIAL (the merged snapshot)
 
 
@@ -57,7 +57,7 @@ def deep_merge(old: Any, patch: Any) -> Any:
     * anything else (lists included) -> patch replaces wholesale.
     """
     if isinstance(old, dict) and isinstance(patch, dict):
-        out: Dict[str, Any] = dict(old)
+        out: dict[str, Any] = dict(old)
         for key, value in patch.items():
             if key in out and isinstance(out[key], dict) and isinstance(value, dict):
                 out[key] = deep_merge(out[key], value)
@@ -83,9 +83,9 @@ class ConflictResolver:
         turn_id: int,
         *,
         summary_text: str = "",
-        source_turn_id: Optional[str] = None,
-        anchor_path: Optional[str] = None,
-        anchor_sha256: Optional[str] = None,
+        source_turn_id: str | None = None,
+        anchor_path: str | None = None,
+        anchor_sha256: str | None = None,
         force_merge: bool = False,
     ) -> ResolutionResult:
         """Resolve a candidate state change into one of ADD/SUPERSEDE/MERGE_PARTIAL.
@@ -157,7 +157,7 @@ class ConflictResolver:
         slot: str,
         turn_id: int,
         *,
-        source_turn_id: Optional[str] = None,
+        source_turn_id: str | None = None,
     ) -> ResolutionResult:
         """Explicit cancellation (RETRACT transition)."""
         active = self.store.get_active(entity, slot, namespace=self.namespace)

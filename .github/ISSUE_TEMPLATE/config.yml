@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/Grove-ovo/chronomem/security/policy
+    about: Please do not describe a vulnerability in a public issue. Use the private route described in the security policy.
