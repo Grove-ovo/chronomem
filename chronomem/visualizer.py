@@ -266,8 +266,11 @@ def _write_atomically(path: Path, text: str) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     created = False
     try:
-        # "x": never write over a file that is already there, whoever made it
-        with open(tmp, "x", encoding="utf-8") as handle:
+        # "x": never write over a file that is already there, whoever made it.
+        # The newline is pinned to LF: the page has the same bytes on every
+        # platform, as the committed one has. Text mode would write CRLF on
+        # Windows, and a test compares the page with the committed one.
+        with open(tmp, "x", encoding="utf-8", newline="\n") as handle:
             created = True
             handle.write(text)
         os.replace(tmp, path)

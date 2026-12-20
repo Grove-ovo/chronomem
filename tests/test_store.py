@@ -6,7 +6,6 @@ import itertools
 import json
 import os
 import random
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -654,7 +653,9 @@ def test_two_processes_write_the_same_database(tmp_path):
 
 
 # --------------------------------------------------------------------- #
-# crash safety: a process killed by SIGKILL, so nothing runs on the way out
+# crash safety: a process killed outright, so nothing runs on the way out.
+# POSIX has SIGKILL for that; Windows has not, and os.kill() there ends the
+# process with the exit code it is given.
 # --------------------------------------------------------------------- #
 _CRASH_AFTER_COMMITS = """
 import os, signal, sys
@@ -664,7 +665,7 @@ db, rows = sys.argv[1], int(sys.argv[2])
 store = MemoryStore(db)
 for i in range(rows):
     store.insert_atom(f"survivor{i}", "kept", {"i": i}, turn_id=i + 1)
-os.kill(os.getpid(), signal.SIGKILL)  # committed, never closed or checkpointed
+os.kill(os.getpid(), getattr(signal, "SIGKILL", 9))  # committed, never checkpointed
 """
 
 _CRASH_MID_TRANSACTION = """
@@ -683,7 +684,7 @@ conn.executemany(
     [(f"victim{i}", f'"half written {i}"', f"half written {i}", 100 + i)
      for i in range(rows)])
 assert os.path.getsize(db + "-wal") > 0, "nothing reached the log"
-os.kill(os.getpid(), signal.SIGKILL)  # the process dies with the transaction open
+os.kill(os.getpid(), getattr(signal, "SIGKILL", 9))  # dies with the transaction open
 """
 
 
@@ -691,7 +692,7 @@ def _die(script: str, db: str, rows: int) -> None:
     done = subprocess.run([sys.executable, "-c", script, db, str(rows)],
                           env=_child_env(), capture_output=True, text=True, timeout=120)
     # killed, not returned: -9 on POSIX, 9 on Windows
-    assert done.returncode in (-signal.SIGKILL, signal.SIGKILL), done.stderr
+    assert done.returncode in (-9, 9), done.stderr
 
 
 def test_committed_writes_survive_a_process_that_is_killed(tmp_path):

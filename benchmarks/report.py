@@ -238,7 +238,8 @@ def write_reports(
     ap("")
 
     md_path = out / "chronobench_results.md"
-    md_path.write_text("\n".join(lines), encoding="utf-8")
+    # LF on every platform, like the report committed in the repository
+    md_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
     json_path = out / "chronobench_results.json"
     json_path.write_text(json.dumps({
@@ -246,6 +247,6 @@ def write_reports(
         "dataset": ds,
         "metrics": metrics,
         "per_category": by_cat,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     return {"markdown": str(md_path), "json": str(json_path)}

@@ -51,6 +51,8 @@ share one database.
 - The timeline page is written through a temporary file and renamed into
   place. A reader never sees a half-written page, and a write that fails leaves
   the previous page as it was.
+- The timeline page and the benchmark report are written with LF line endings
+  on every platform. On Windows they used to come out with CRLF.
 - `tests/test_docs.py` checks the PRD against the transformation checklist
   and the sources against both: requirement IDs, milestone membership, the
   coverage matrix, relative links, and that a reference to a PRD section says

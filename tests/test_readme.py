@@ -71,6 +71,13 @@ def commands_of(body: str) -> list[Command]:
 
 
 def same_output(sample: str, actual: str) -> bool:
+    """Whether the output a command printed is the output the README shows.
+
+    The README shows paths as a Unix shell prints them. Windows prints the
+    same path with backslashes, so separators are not part of the comparison.
+    """
+    sample = sample.replace("\\", "/")
+    actual = actual.replace("\\", "/")
     expected = sample.strip().split("\n")
     got = actual.strip().split("\n") if actual.strip() else []
     j = 0
@@ -113,6 +120,14 @@ class ReadmeRun:
                               capture_output=True, text=True)
         self.output = done.stdout + done.stderr
         return done.returncode
+
+
+def test_path_separators_do_not_count_but_everything_else_does():
+    shown = "visualizer written: visualizer/index.html (9 atoms embedded)"
+    assert same_output(shown, shown)
+    assert same_output(shown, "visualizer written: visualizer\\index.html (9 atoms embedded)")
+    assert not same_output(shown, shown.replace("9 atoms", "8 atoms"))
+    assert not same_output(shown, "")
 
 
 def readme_text() -> str:
