@@ -10,11 +10,25 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
 
-# Runtime artifacts (SQLite databases)
+# Runtime artifacts (SQLite databases and their write-ahead log sidecars), and
+# the temporary file of a write that was interrupted before its rename
+*.tmp
 *.db
 *.sqlite
 *.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Local audit notes, kept out of the published repository
+audit_lld_docs/
 
 # OS
 .DS_Store

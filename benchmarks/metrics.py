@@ -1,4 +1,4 @@
-"""Deterministic metric computation for ChronoBench-100 (PRD §2).
+"""Deterministic metric computation for ChronoBench-100 (PRD v2.0, §9.2).
 
 Four headline metrics:
 
@@ -14,19 +14,20 @@ Plus an auxiliary ``As_Of_Acc`` (time-travel Q&A) and context-token costs.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+import math
+from typing import Any
 
 from benchmarks.dataset import ABSTAIN
 
-__all__ = ["slot_prf1", "evaluate_records", "HEADLINE_METRICS"]
+__all__ = ["HEADLINE_METRICS", "evaluate_records", "slot_prf1"]
 
 HEADLINE_METRICS = ["Temporal_State_Acc", "Stale_Poisoning_Rate",
                     "Slot_Merge_F1", "Abstention_Acc"]
 
 
-def slot_prf1(pred: Optional[Dict[str, Any]],
-              gold: Dict[str, Any]) -> Tuple[float, float, float]:
-    """Field-level precision/recall/F1 (PRD §2 metric 3).
+def slot_prf1(pred: dict[str, Any] | None,
+              gold: dict[str, Any]) -> tuple[float, float, float]:
+    """Field-level precision/recall/F1 (PRD v2.0, §9.2: SMF).
 
     A predicted field counts toward precision; it is a true positive only
     when its value equals the ground truth (wrong values also count as
@@ -43,19 +44,27 @@ def slot_prf1(pred: Optional[Dict[str, Any]],
 
 
 def _value_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a == b
-    return a == b
+    return bool(a == b)
 
 
-def evaluate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _mean(values: list[float]) -> float:
+    """Arithmetic mean of a non-empty list, the same on every Python version.
+
+    ``sum()`` of floats changed its algorithm in Python 3.12, which can move the
+    last digit of an average. ``math.fsum`` is exact everywhere, so a published
+    figure does not depend on the interpreter that produced it.
+    """
+    return math.fsum(values) / len(values)
+
+
+def evaluate_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate metric values from per-query evaluation records.
 
     Each record: {system, category, query_type, expected, expected_reason,
     expected_slots, abstained, reason, value, slots,
     context_poisoned: int, context_total: int}
     """
-    per_system: Dict[str, Dict[str, Any]] = {}
+    per_system: dict[str, dict[str, Any]] = {}
 
     systems = sorted({r["system"] for r in records})
     for system in systems:
@@ -80,7 +89,7 @@ def evaluate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             if r["category"] == "partial_update" and r["expected_slots"]:
                 _, _, f1 = slot_prf1(r["slots"], r["expected_slots"])
                 f1s.append(f1)
-        slot_f1 = sum(f1s) / len(f1s) if f1s else None
+        slot_f1 = _mean(f1s) if f1s else None
 
         # 4. Abstention_Acc — denominator = 拒答类查询 (expected == ABSTAIN):
         #    retracted / no-evidence / anchor-drifted traps
@@ -121,7 +130,7 @@ def evaluate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         }
 
     # per-category accuracy breakdown for the report
-    by_cat: Dict[str, Dict[str, Dict[str, float]]] = {}
+    by_cat: dict[str, dict[str, dict[str, float]]] = {}
     for cat in ("reversal", "partial_update", "retraction", "as_of", "anchor_drift"):
         by_cat[cat] = {}
         for system in systems:
@@ -132,7 +141,7 @@ def evaluate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             if cat == "partial_update":
                 f1s = [slot_prf1(r["slots"], r["expected_slots"])[2]
                        for r in rs if r["expected_slots"]]
-                by_cat[cat][system] = {"Slot_Merge_F1": sum(f1s) / len(f1s)}
+                by_cat[cat][system] = {"Slot_Merge_F1": _mean(f1s)}
             elif cat == "as_of":
                 ok = sum(1 for r in rs
                          if not r["abstained"] and _value_equal(r["value"], r["expected"]))

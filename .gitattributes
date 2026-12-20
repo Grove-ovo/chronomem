@@ -1,0 +1,4 @@
+# The same line endings on every platform, whatever the local git settings.
+# Tests compare generated files with the committed ones byte for byte, and the
+# Windows runners of GitHub Actions convert text files to CRLF by default.
+* text=auto eol=lf

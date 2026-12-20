@@ -1,0 +1,41 @@
+name: Feature request
+description: A capability the engine or its tools should have
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ChronoMem follows a written requirements document,
+        `docs/requirements/ChronoMem_PRD_v2.0.md`. A request that fits its
+        direction has a good chance of being picked up; a request that points
+        elsewhere is still worth discussing.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What an agent or its developer cannot do today, and what goes wrong because of it
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should happen instead
+      description: The behaviour you expect, with a short example if you have one
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: trust
+    attributes:
+      label: Does it touch what an agent can trust?
+      description: Changes to what is returned as current, to time travel or to anchors need the most care
+      options:
+        - "No"
+        - "Yes, and I have described the risk"
+        - "Not sure"
+    validations:
+      required: true

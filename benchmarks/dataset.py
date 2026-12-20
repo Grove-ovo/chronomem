@@ -1,4 +1,4 @@
-"""ChronoBench-100 — cross-session conflict evolution benchmark (PRD §3.5).
+"""ChronoBench-100 — cross-session conflict evolution benchmark (PRD v2.0, FR-E01).
 
 100 multi-session conflict-evolution samples across 5 scenario categories
 (20 each):
@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-__all__ = ["build_chronobench_100", "CATEGORIES", "ABSTAIN"]
+__all__ = ["ABSTAIN", "CATEGORIES", "build_chronobench_100"]
 
 ABSTAIN = "__ABSTAIN__"
 
@@ -39,7 +38,7 @@ SLOT_POOL = [
     ("framework", "前端框架", ["react", "vue", "svelte", "angular", "nextjs"]),
 ]
 
-CONFIG_TEMPLATES = {
+CONFIG_TEMPLATES: dict[str, dict[str, Any]] = {
     "deploy_config": {
         "zh": "部署配置",
         "fields": {
@@ -94,8 +93,8 @@ SVC_NAMES = ["orders", "payment", "inventory", "shipping", "notify",
 # --------------------------------------------------------------------- #
 def _statement(turn_id: int, session_id: int, text: str, *, entity: str,
                slot: str, value: Any = None, op: str = "set",
-               anchor_path: Optional[str] = None) -> Dict[str, Any]:
-    st: Dict[str, Any] = {
+               anchor_path: str | None = None) -> dict[str, Any]:
+    st: dict[str, Any] = {
         "turn_id": turn_id, "session_id": session_id, "speaker": "user",
         "text": text,
         "statement": {"entity": entity, "slot": slot, "value": value, "op": op},
@@ -105,7 +104,7 @@ def _statement(turn_id: int, session_id: int, text: str, *, entity: str,
     return st
 
 
-def _filler_turn(turn_id: int, session_id: int, rng: random.Random) -> Dict[str, Any]:
+def _filler_turn(turn_id: int, session_id: int, rng: random.Random) -> dict[str, Any]:
     fillers = [
         "帮我看看今天的日程安排。", "这句话翻译成英文怎么说？",
         "顺便记一下，明早九点提醒我站会。", "刚才说的方案总结一下吧。",
@@ -115,7 +114,7 @@ def _filler_turn(turn_id: int, session_id: int, rng: random.Random) -> Dict[str,
             "speaker": "user", "text": rng.choice(fillers)}
 
 
-def _split_sessions(turns: List[Dict[str, Any]], n_sessions: int,
+def _split_sessions(turns: list[dict[str, Any]], n_sessions: int,
                     rng: random.Random) -> None:
     """Assign session ids to turns, roughly evenly, in order."""
     if len(turns) <= n_sessions:
@@ -124,15 +123,15 @@ def _split_sessions(turns: List[Dict[str, Any]], n_sessions: int,
         return
     cuts = sorted(rng.sample(range(1, len(turns)), min(n_sessions - 1, len(turns) - 1)))
     sid, prev = 1, 0
-    for c in cuts + [len(turns)]:
+    for c in [*cuts, len(turns)]:
         for t in turns[prev:c]:
             t["session_id"] = sid
         prev = c
         sid += 1
 
 
-def _pack(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    by_session: Dict[int, List[Dict[str, Any]]] = {}
+def _pack(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_session: dict[int, list[dict[str, Any]]] = {}
     for t in turns:
         by_session.setdefault(t["session_id"], []).append(t)
     return [{"session_id": s, "turns": ts} for s, ts in sorted(by_session.items())]
@@ -141,18 +140,19 @@ def _pack(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # --------------------------------------------------------------------- #
 # category 1: reversal
 # --------------------------------------------------------------------- #
-def gen_reversal(idx: int, rng: random.Random) -> Dict[str, Any]:
+def gen_reversal(idx: int, rng: random.Random) -> dict[str, Any]:
     slot, slot_zh, pool = rng.choice(SLOT_POOL)
     user = rng.choice(USER_NAMES)
     entity = f"user_{user}_{idx % 3 + 1}"
     n_reversals = rng.randint(3, 5)
     values = rng.sample(pool, n_reversals)
 
-    turns: List[Dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
     turn = 2
     for i, value in enumerate(values):
         if i > 0:
-            turns.append(_filler_turn(turn, 1, rng)); turn += 1
+            turns.append(_filler_turn(turn, 1, rng))
+            turn += 1
         text = rng.choice([
             f"从现在起我的{slot_zh}换成 {value}，以后都用这个。",
             f"改主意了：{slot_zh}以后统一用 {value}。",
@@ -161,7 +161,8 @@ def gen_reversal(idx: int, rng: random.Random) -> Dict[str, Any]:
         turns.append(_statement(turn, 1, text, entity=entity, slot=slot, value=value))
         turn += rng.randint(2, 4)
 
-    turns.append(_filler_turn(turn, 1, rng)); turn += 1
+    turns.append(_filler_turn(turn, 1, rng))
+    turn += 1
     q_turn = turn
     query = {
         "query_id": "q_current", "type": "current", "turn_id": q_turn,
@@ -179,7 +180,7 @@ def gen_reversal(idx: int, rng: random.Random) -> Dict[str, Any]:
 # --------------------------------------------------------------------- #
 # category 2: partial_update
 # --------------------------------------------------------------------- #
-def gen_partial_update(idx: int, rng: random.Random) -> Dict[str, Any]:
+def gen_partial_update(idx: int, rng: random.Random) -> dict[str, Any]:
     name = rng.choice(list(CONFIG_TEMPLATES))
     tpl = CONFIG_TEMPLATES[name]
     svc = rng.choice(SVC_NAMES)
@@ -188,7 +189,7 @@ def gen_partial_update(idx: int, rng: random.Random) -> Dict[str, Any]:
     fields = dict(tpl["fields"])
     initial = {f: rng.choice(vals) for f, vals in fields.items()}
 
-    turns: List[Dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
     turn = 2
     init_text = (f"记录一下，{entity} 的{tpl['zh']}如下："
                  + "，".join(f"{tpl['field_zh'][f]}={initial[f]}" for f in initial)
@@ -204,7 +205,8 @@ def gen_partial_update(idx: int, rng: random.Random) -> Dict[str, Any]:
         choices = [v for v in fields[f] if v != final[f]]
         new_val = rng.choice(choices)
         final[f] = new_val
-        turns.append(_filler_turn(turn, 1, rng)); turn += 1
+        turns.append(_filler_turn(turn, 1, rng))
+        turn += 1
         text = rng.choice([
             f"{tpl['zh']}只改一项：{tpl['field_zh'][f]}改成 {new_val}，其余字段全部保持不变。",
             f"把{tpl['field_zh'][f]}调整为 {new_val}，其他配置原样保留。",
@@ -213,7 +215,8 @@ def gen_partial_update(idx: int, rng: random.Random) -> Dict[str, Any]:
                                 value={f: new_val}, op="partial"))
         turn += 2
 
-    turns.append(_filler_turn(turn, 1, rng)); turn += 1
+    turns.append(_filler_turn(turn, 1, rng))
+    turn += 1
     query = {
         "query_id": "q_full_config", "type": "current", "turn_id": turn,
         "text": f"目前 {entity} 的{tpl['zh']}完整配置是什么？逐项列出。",
@@ -231,7 +234,7 @@ def gen_partial_update(idx: int, rng: random.Random) -> Dict[str, Any]:
 # --------------------------------------------------------------------- #
 # category 3: retraction + no-evidence traps
 # --------------------------------------------------------------------- #
-def gen_retraction(idx: int, rng: random.Random) -> Dict[str, Any]:
+def gen_retraction(idx: int, rng: random.Random) -> dict[str, Any]:
     slot, slot_zh, pool = rng.choice(SLOT_POOL)
     user = rng.choice(USER_NAMES)
     entity = f"user_{user}_{idx % 3 + 1}"
@@ -239,12 +242,13 @@ def gen_retraction(idx: int, rng: random.Random) -> Dict[str, Any]:
     ghost_slot, ghost_zh, _ = rng.choice(
         [s for s in SLOT_POOL if s[0] != slot])
 
-    turns: List[Dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
     turn = 2
     turns.append(_statement(turn, 1, f"我的{slot_zh}设定为 {value}。",
                             entity=entity, slot=slot, value=value))
     turn += rng.randint(2, 3)
-    turns.append(_filler_turn(turn, 1, rng)); turn += 1
+    turns.append(_filler_turn(turn, 1, rng))
+    turn += 1
     turn += 1
     retract_text = rng.choice([
         f"把{slot_zh}这个设定取消掉，已经不作数了。",
@@ -278,16 +282,16 @@ def gen_retraction(idx: int, rng: random.Random) -> Dict[str, Any]:
 # --------------------------------------------------------------------- #
 # category 4: as_of time travel
 # --------------------------------------------------------------------- #
-def gen_as_of(idx: int, rng: random.Random) -> Dict[str, Any]:
+def gen_as_of(idx: int, rng: random.Random) -> dict[str, Any]:
     slot, slot_zh, pool = rng.choice(SLOT_POOL)
     user = rng.choice(USER_NAMES)
     entity = f"user_{user}_tt{idx % 3 + 1}"
     values = rng.sample(pool, 3)
 
-    turns: List[Dict[str, Any]] = []
-    change_turns: List[int] = []
+    turns: list[dict[str, Any]] = []
+    change_turns: list[int] = []
     turn = 2
-    for i, value in enumerate(values):
+    for value in values:
         turns.append(_statement(turn, 1,
                                 f"我的{slot_zh}从现在开始用 {value}。",
                                 entity=entity, slot=slot, value=value))
@@ -340,7 +344,7 @@ class Stats:
 REF_ACTS = ["rename_entry", "delete_file", "delete_entry"]
 
 
-def gen_anchor_drift(idx: int, rng: random.Random) -> Dict[str, Any]:
+def gen_anchor_drift(idx: int, rng: random.Random) -> dict[str, Any]:
     svc = SVC_NAMES[idx % len(SVC_NAMES)]
     cls = f"{svc.capitalize()}Service"
     entry = "process"
@@ -356,7 +360,7 @@ def gen_anchor_drift(idx: int, rng: random.Random) -> Dict[str, Any]:
     value = {"module": path, "entry": f"{cls}.{entry}"}
     ctrl_value = {"module": stats_path, "entry": "Stats.render"}
 
-    turns: List[Dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
     turn = 2
     turns.append(_statement(
         turn, 1,
@@ -432,9 +436,9 @@ SESSION_COUNTS = {
 }
 
 
-def build_chronobench_100(seed: int = 20261111) -> List[Dict[str, Any]]:
+def build_chronobench_100(seed: int = 20261111) -> list[dict[str, Any]]:
     """Deterministically generate the full 100-sample benchmark."""
-    samples: List[Dict[str, Any]] = []
+    samples: list[dict[str, Any]] = []
     for cat in CATEGORIES:
         for i in range(1, PER_CATEGORY + 1):
             # per-sample seed keeps categories independent of ordering
@@ -449,8 +453,8 @@ def build_chronobench_100(seed: int = 20261111) -> List[Dict[str, Any]]:
     return samples
 
 
-def dataset_summary(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
-    by_cat: Dict[str, int] = {}
+def dataset_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    by_cat: dict[str, int] = {}
     q_total = 0
     for s in samples:
         by_cat[s["category"]] = by_cat.get(s["category"], 0) + 1

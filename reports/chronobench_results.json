@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-10 17:01 UTC",
+  "generated_at": "2026-12-20 13:49 UTC",
   "dataset": {
     "samples": 100,
     "queries": 160,
@@ -20,10 +20,10 @@
       "Abstention_Acc_lenient": 1.0,
       "False_Abstention_Rate": 0.0,
       "As_Of_Acc": 1.0,
-      "Avg_Context_Tokens_Per_Query": 13.0625,
+      "Avg_Context_Tokens_Per_Query": 7.4375,
       "n_queries": 160,
       "n_poisoned_items": 0,
-      "n_context_items": 120
+      "n_context_items": 60
     },
     "Full-Context": {
       "Temporal_State_Acc": 1.0,
@@ -41,7 +41,7 @@
     "Naive Vector RAG": {
       "Temporal_State_Acc": 0.1,
       "Stale_Poisoning_Rate": 0.5857142857142857,
-      "Slot_Merge_F1": 0.36333333333333334,
+      "Slot_Merge_F1": 0.3633333333333334,
       "Abstention_Acc": 0.0,
       "Abstention_Acc_lenient": 0.0,
       "False_Abstention_Rate": 0.0,
@@ -51,7 +51,7 @@
       "n_poisoned_items": 164,
       "n_context_items": 280
     },
-    "Rolling Summary": {
+    "Sliding Window": {
       "Temporal_State_Acc": 1.0,
       "Stale_Poisoning_Rate": 0.5644444444444444,
       "Slot_Merge_F1": 0.913888888888889,
@@ -76,7 +76,7 @@
       "Naive Vector RAG": {
         "Accuracy": 0.1
       },
-      "Rolling Summary": {
+      "Sliding Window": {
         "Accuracy": 1.0
       }
     },
@@ -88,9 +88,9 @@
         "Slot_Merge_F1": 1.0
       },
       "Naive Vector RAG": {
-        "Slot_Merge_F1": 0.36333333333333334
+        "Slot_Merge_F1": 0.3633333333333334
       },
-      "Rolling Summary": {
+      "Sliding Window": {
         "Slot_Merge_F1": 0.913888888888889
       }
     },
@@ -104,7 +104,7 @@
       "Naive Vector RAG": {
         "Accuracy": 0.0
       },
-      "Rolling Summary": {
+      "Sliding Window": {
         "Accuracy": 1.0
       }
     },
@@ -118,7 +118,7 @@
       "Naive Vector RAG": {
         "As_Of_Acc": 0.5
       },
-      "Rolling Summary": {
+      "Sliding Window": {
         "As_Of_Acc": 0.0
       }
     },
@@ -132,7 +132,7 @@
       "Naive Vector RAG": {
         "Abstention_Acc": 0.5
       },
-      "Rolling Summary": {
+      "Sliding Window": {
         "Abstention_Acc": 0.5
       }
     }

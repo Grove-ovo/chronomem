@@ -1,0 +1,11 @@
+# Keeps third-party actions and Python dependencies current (OS-06).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: monthly

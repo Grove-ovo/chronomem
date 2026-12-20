@@ -1,11 +1,12 @@
-"""Unit tests for M2 — 4-state conflict resolution state machine (PRD §3.2)."""
+"""Unit tests for the 4-state conflict resolution state machine (PRD v2.0, FR-W01)."""
 
 from __future__ import annotations
 
-import pytest
+import itertools
 
+import pytest
 from chronomem.resolver import ConflictResolver, Resolution, deep_merge
-from chronomem.store import MemoryStore
+from chronomem.store import MemoryStore, TimeOrderError
 
 
 @pytest.fixture()
@@ -102,6 +103,32 @@ def test_merge_partial_keeps_history_snapshots_intact(resolver):
     assert versions[-1].status == "active"
 
 
+def test_force_merge_treats_extending_keys_as_a_partial_update(resolver):
+    resolver.write("deploy", "cfg", {"a": 1}, turn_id=1)
+    # keys the value did not have before: a schema replacement by default
+    replaced = resolver.write("deploy", "cfg", {"a": 2, "b": 3}, turn_id=2)
+    assert replaced.operation == Resolution.SUPERSEDE
+    assert replaced.new_atom.value == {"a": 2, "b": 3}
+
+    merged = resolver.write("deploy", "cfg", {"c": 4}, turn_id=3, force_merge=True)
+    assert merged.operation == Resolution.MERGE_PARTIAL
+    assert merged.new_atom.value == {"a": 2, "b": 3, "c": 4}
+    assert merged.merged_value == {"a": 2, "b": 3, "c": 4}
+    assert merged.old_atom.status == "stale"
+    assert merged.old_atom.superseded_by == merged.new_atom.atom_id
+
+
+def test_force_merge_does_not_turn_a_scalar_into_a_merge(resolver):
+    resolver.write("user", "lang", "Python", turn_id=1)
+    result = resolver.write("user", "lang", {"name": "Rust"}, turn_id=2,
+                            force_merge=True)
+    assert result.operation == Resolution.SUPERSEDE
+    assert result.new_atom.value == {"name": "Rust"}
+    # and without an active version it is still an ADD
+    assert resolver.write("user", "new", {"x": 1}, turn_id=1,
+                          force_merge=True).operation == Resolution.ADD
+
+
 # --------------------------------------------------------------------- #
 # RETRACT
 # --------------------------------------------------------------------- #
@@ -133,6 +160,17 @@ def test_retract_then_readd(resolver):
     assert resolver.store.verify_invariants() == []
 
 
+def test_rejected_write_leaves_the_active_version_untouched(resolver):
+    resolver.write("user", "db", "MySQL", turn_id=5)
+    with pytest.raises(TimeOrderError):
+        resolver.write("user", "db", "PostgreSQL", turn_id=2)
+    with pytest.raises(TimeOrderError):
+        resolver.retract("user", "db", turn_id=2)
+    assert resolver.store.get_active("user", "db").value == "MySQL"
+    assert resolver.store.count() == 1
+    assert resolver.store.verify_invariants() == []
+
+
 # --------------------------------------------------------------------- #
 # long evolution sequences keep the invariant
 # --------------------------------------------------------------------- #
@@ -149,9 +187,8 @@ def test_mixed_sequence_preserves_invariant_and_chain(resolver):
     assert [v.valid_from_turn for v in versions] == [1, 2, 3, 5, 6]
     assert resolver.store.verify_invariants() == []
 
-    ops = resolver.store
     # every stale version closed exactly where its successor began
-    for prev, nxt in zip(versions, versions[1:]):
+    for prev, nxt in itertools.pairwise(versions):
         if nxt.supersedes is not None:
             assert nxt.supersedes == prev.atom_id
             assert prev.valid_to_turn == nxt.valid_from_turn
